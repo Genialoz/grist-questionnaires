@@ -1,5 +1,5 @@
 import {ficheIdentifier,ficheHeading} from "../shared/fiche-identifiant.js";
-import {rowsFromTable, sortByOrder, sortStructuresByOrder, codeOf, evaluateCondition, isTrue, isRequiredQuestion, validateQuestion, cleanNumber, sumNumbers} from "../shared/grist-common.js";
+import {rowsFromTable, sortByOrder, codeOf, evaluateCondition, isTrue, isRequiredQuestion, validateQuestion, cleanNumber, sumNumbers} from "../shared/grist-common.js";
 import {serializeAnswer, hydrateResponse, assertRevision, validateWholeResponse, generateResumeToken, findResponseByResumeToken} from "./persistence.js";
 import {getIssuedResume, issueResume, claimResumeCreation, clearIssuedResume, canCreateFromUniqueLink, unavailableResumeMessage, unreadableCreationMessage} from "./reprise-guard.mjs";
 import {writeWorkbook} from "./xlsx-lite.js";
@@ -510,7 +510,7 @@ export function optionsFor(q, def, answers={}) {
     const ref=def.referentials.find(r=>codeOf(r.Referentiel_Code)===rc);
     const source=String(ref?.Type_source ?? "VALEURS_REFERENTIELS").trim().toUpperCase();
     if (source==="STRUCTURES") {
-      const rows=sortStructuresByOrder((def.structures ?? []).filter(active));
+      const rows=sortByOrder((def.structures ?? []).filter(active));
       refs=applyChoiceFilters(q,def,answers,rows.map(v=>({value:codeOf(v.Structure_Code),label:first(v,["Nom","Libelle","Libellé","Structure_Code"],codeOf(v.Structure_Code)),source:"structure",rowId:v.id,exclusive:referenceOptionExclusive(q,codeOf(v.Structure_Code))})),rows,"Structure_Code","Parent_Code");
     } else if (source==="VALEURS_REFERENTIELS") {
       const rows=sortByOrder(def.referentialValues.filter(v=>resolveRefCode(v.Referentiel_Code,def.referentials,"Referentiel_Code")===rc && active(v)));
@@ -840,7 +840,6 @@ export function controlKind(question) {
   const t=String(question.Type_question ?? question.Type ?? "").trim().toLowerCase();
   if (t.includes("texte long")) return "textarea";
   if (t.includes("email")) return "email";
-  if (t.includes("téléphone") || t.includes("telephone")) return "tel";
   if (t.includes("montant")) return "number";
   if (t.includes("nombre") || t.includes("numérique") || t.includes("numerique")) return "number";
   if (t.includes("date")) return "date";
@@ -1377,7 +1376,7 @@ function renderControl(q, answers=state.answers, ficheMode=false, forcedReadOnly
   if (kind==="select") {const forced=locked?campaignPersonalization():null;const opts=[...(q.options??[])];if(locked&&forced&&String(forced.value)!==""&&!opts.some(o=>String(o.value)===String(forced.value)))opts.unshift({value:forced.value,label:forced.label||forced.value});if(isMultiSelectList(q)){const selected=new Set(Array.isArray(value)?value.map(String):value?[String(value)]:[]),labels=opts.filter(o=>selected.has(String(o.value))).map(o=>o.label),open=state.openMultiSelect===`${ficheMode?"f":"p"}:${code}`,summary=open?"Sélectionner des modalités":(labels.length?labels.join(", "):"— Sélectionner —");return `<div class="select-group multi-select-group"><details class="multi-select-dropdown" data-multiselect-details="${escapeHtml(code)}" data-multiselect-scope="${ficheMode?"f":"p"}"${open?" open":""}><summary><span>${escapeHtml(summary)}</span><small>${selected.size?`${selected.size} sélection${selected.size>1?"s":""}`:""}</small></summary><div class="multi-select-panel">${opts.map(o=>`<label class="multi-select-option"><input type="checkbox" data-multiselect="1" data-${ficheMode?"fiche-":""}question="${escapeHtml(code)}" value="${escapeHtml(o.value)}" data-exclusive="${o.exclusive?"1":"0"}"${selected.has(String(o.value))?" checked":""}${readOnly?" disabled":""}><span>${escapeHtml(o.label)}</span></label>`).join("")}</div></details>${!readOnly?`<button type="button" class="clear-answer" data-${ficheMode?"clear-fiche-question":"clear-question"}="${escapeHtml(code)}">Effacer la réponse</button>`:""}</div>`;}return `<div class="select-group"><select ${attrs}><option value="">— Sélectionner —</option>${opts.map(o=>`<option value="${escapeHtml(o.value)}"${String(value)===String(o.value)?" selected":""}>${escapeHtml(o.label)}</option>`).join("")}</select>${!readOnly?`<button type="button" class="clear-answer" data-${ficheMode?"clear-fiche-question":"clear-question"}="${escapeHtml(code)}">Effacer la réponse</button>`:""}</div>`;}
   if (kind==="radio") return `<div class="radio-group">${q.options.map(o=>`<label class="radio-option"><input type="radio" name="${escapeHtml(code)}" data-${ficheMode?"fiche-":""}question="${escapeHtml(code)}" value="${escapeHtml(o.value)}"${String(value)===String(o.value)?" checked":""}${readOnly?" disabled":""}><span>${escapeHtml(o.label)}</span></label>`).join("")}${!readOnly?`<button type="button" class="clear-answer" data-${ficheMode?"clear-fiche-question":"clear-question"}="${escapeHtml(code)}">Effacer la réponse</button>`:""}</div>`;
   if (kind==="checkbox") {const selected=new Set(Array.isArray(value)?value.map(String):value?[String(value)]:[]);return `<div class="checkbox-group">${q.options.map(o=>`<label class="radio-option"><input type="checkbox" data-${ficheMode?"fiche-":""}question="${escapeHtml(code)}" value="${escapeHtml(o.value)}" data-exclusive="${o.exclusive?"1":"0"}"${selected.has(String(o.value))?" checked":""}${readOnly?" disabled":""}><span>${escapeHtml(o.label)}</span></label>`).join("")}${!readOnly?`<button type="button" class="clear-answer" data-${ficheMode?"clear-fiche-question":"clear-question"}="${escapeHtml(code)}">Effacer la réponse</button>`:""}</div>`;}
-  return `<input type="${kind}" ${attrs}${kind==="tel"?' inputmode="tel" autocomplete="tel" placeholder="06 12 34 56 78 ou +33 6 12 34 56 78"':""} value="${escapeHtml(value)}"${kind==="number" && q.Nb_decimales!=null && q.Nb_decimales!=="" ? ` step="${1/(10**Number(q.Nb_decimales))}"` : ""}>`;
+  return `<input type="${kind}" ${attrs} value="${escapeHtml(value)}"${kind==="number" && q.Nb_decimales!=null && q.Nb_decimales!=="" ? ` step="${1/(10**Number(q.Nb_decimales))}"` : ""}>`;
 }
 
 
