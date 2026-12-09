@@ -1,3 +1,17 @@
+
+:root{color-scheme:light;--ui-page-bg:#f5f4f8;--ui-panel-bg:#ffffff;--ui-input-bg:#ffffff;--ui-text-strong:#1c2437;--ui-text-default:#29272e;--ui-placeholder:#7b8799}
+html{color-scheme:light}
+body{background:var(--ui-page-bg);color:var(--ui-text-default);-webkit-text-fill-color:currentColor}
+button,input,select,textarea{font:inherit;color:var(--ui-text-strong);-webkit-text-fill-color:currentColor}
+input,select,textarea{background:var(--ui-input-bg);caret-color:var(--ui-text-strong)}
+input::placeholder,textarea::placeholder{color:var(--ui-placeholder);opacity:1}
+select option,optgroup{color:var(--ui-text-strong);background:#fff}
+button{background:#fff;color:var(--ui-text-strong)}
+body[data-module="concepteur"] .topbar,body[data-module="concepteur"] .panel,body[data-module="concepteur"] #canvas,body[data-module="concepteur"] #properties,body[data-module="concepteur"] .app-dialog,body[data-module="concepteur"] .dialog-shell{color:var(--ui-text-strong)}
+body[data-module="concepteur"] .btn,body[data-module="concepteur"] .secondary-btn{color:var(--ui-text-strong)}
+body[data-module="concepteur"] .btn.btn-primary{color:#fff}
+body[data-module="concepteur"] .tree-item,body[data-module="concepteur"] .tree-item *{color:inherit}
+body[data-module="concepteur"] .panel-title,body[data-module="concepteur"] .selectors label,body[data-module="concepteur"] .form-field label,body[data-module="concepteur"] .tree-variable,body[data-module="concepteur"] .hint,body[data-module="concepteur"] .appearance-explain,body[data-module="concepteur"] .designer-draft{ -webkit-text-fill-color:currentColor }
 *{box-sizing:border-box}body{margin:0;background:#f5f4f8;color:#29272e;font-family:Arial,sans-serif}button,input,select,textarea{font:inherit}
 #designer{min-height:100vh;padding:18px}.topbar{display:flex;justify-content:space-between;gap:20px;align-items:flex-end;margin-bottom:14px}.topbar h1{margin:0}.topbar p{margin:4px 0;color:#6c6872}
 .selectors,.addbar,.form-actions{display:flex;gap:8px;flex-wrap:wrap}.selectors label{font-size:.82rem;color:#625e68}.selectors select,.form-field input,.form-field select,.form-field textarea{display:block;width:100%;margin-top:5px;padding:9px;border:1px solid #c9c5cf;border-radius:8px;background:white}
