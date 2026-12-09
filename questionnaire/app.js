@@ -1,6 +1,7 @@
 import {ficheIdentifier,ficheHeading} from "../shared/fiche-identifiant.js";
 import {rowsFromTable, sortByOrder, sortStructuresByOrder, codeOf, evaluateCondition, isTrue, isRequiredQuestion, validateQuestion, cleanNumber, sumNumbers} from "../shared/grist-common.js";
 import {serializeAnswer, hydrateResponse, assertRevision, validateWholeResponse, generateResumeToken, findResponseByResumeToken} from "./persistence.js";
+import {getIssuedResume, issueResume, claimResumeCreation, clearIssuedResume, canCreateFromUniqueLink, unavailableResumeMessage, unreadableCreationMessage} from "./reprise-guard.mjs";
 import {writeWorkbook} from "./xlsx-lite.js";
 import {effectiveQuestion,matrixValidationErrors,validateConfiguredQuestion,coherenceResult} from "./validation.js";
 import {readPeriodConfiguration, periodSelectionHtml, periodLabel, periodForNewFiche, periodEditable, periodCanChangeStructure, periodMatches} from "./periodes.js";
@@ -1695,7 +1696,8 @@ function render() {
   const logoSize=first(vm.version,["Logo_Taille"],"moyen");
   const logoAlign=first(vm.version,["Logo_Alignement"],"gauche");
   const footer=first(vm.version,["Pied_de_page","Pied_page","Footer"],"");
-  status.innerHTML=(state.previewMode?`<div class="status-info">Mode aperçu — aucune réponse ne sera enregistrée.</div>`:"")+(state.saving?`<div class="status-info">Enregistrement…</div>`:"")+(state.statusMessage?`<div class="status-info">${state.validationJustCompleted?richTextHtml(state.statusMessage):escapeHtml(state.statusMessage)}</div>`:"")+(state.saveError?`<div class="status-error">${escapeHtml(state.saveError)}</div>`:"")+(state.previewMode?"":resumeNotice());
+  status.innerHTML=(state.previewMode?`<div class="status-info">Mode aperçu — aucune réponse ne sera enregistrée.</div>`:"")+(state.saving?`<div class="status-info">Enregistrement…</div>`:"")+(state.statusMessage?`<div class="status-info">${state.validationJustCompleted?richTextHtml(state.statusMessage):escapeHtml(state.statusMessage)}</div>`:"")+(state.saveError?`<div class="status-error">${escapeHtml(state.saveError)}${resumeRecoveryActionHtml()}</div>`:"")+(state.previewMode?"":resumeNotice());
+  bindResumeRecoveryAction();
   const showProgress=isTrue(first(vm.version,["Afficher_progression","Afficher_barre_progression","Barre_progression"],true));
   const legacyShowToc=isTrue(first(vm.version,["Afficher_sommaire","Sommaire"],false));
   const tocMode=String(first(vm.version,["Mode_sommaire"],legacyShowToc?"toujours":"desactive"));
@@ -2464,17 +2466,25 @@ function requestedParam(name){
   }
   return "";
 }
+function resumeStorage(){try{return globalThis.sessionStorage}catch{return null}}
 function pendingUniqueResumeToken(){
-  try{return String(sessionStorage.getItem("gristionnaire.pendingUniqueResume")||"").trim()}catch{return ""}
+  const issued=getIssuedResume(resumeStorage());
+  const access=requestedParam("Acces_");
+  // Un jeton préparé pour une autre campagne ne doit pas servir de reprise.
+  return issued && (!access || issued.access===access) ? issued.token : "";
 }
-function setPendingUniqueResumeToken(token){
-  try{if(token)sessionStorage.setItem("gristionnaire.pendingUniqueResume",String(token));else sessionStorage.removeItem("gristionnaire.pendingUniqueResume")}catch{}
+function setPendingUniqueResumeToken(token,access=""){
+  const storage=resumeStorage();
+  if(!token){clearIssuedResume(storage);return true;}
+  return issueResume(storage,String(token),String(access));
 }
 function requestedResumeToken(){return requestedParam("Reprise_")||requestedParam("Reprise")||pendingUniqueResumeToken()}
 function accessibleResponse(def){
   const rows=(def.responses??[]).filter(r=>!isTrue(r.Supprime_logiquement));
   const resume=requestedResumeToken();
-  if(resume){const match=findResponseByResumeToken(rows,resume);if(match)return match;}
+  // Une reprise explicite est une identité : ne jamais se rabattre sur une autre
+  // réponse visible à cause d'un compte Grist connecté ou de sa session.
+  if(resume)return findResponseByResumeToken(rows,resume);
   const requested=requestedParam("Reponse_");
   if(requested){const match=rows.find(r=>String(r.id)===requested||String(codeOf(r.Reponse_Code))===requested);if(match)return match;}
   // Acces_ n’est pas toujours exposé à l’iframe du widget Grist (notamment
@@ -2564,14 +2574,24 @@ async function ensureResponse(){
     if(existing) state.response=existing;
   }
   if(!state.response){
+    const unique=isUniqueLinkCampaign(campaign), resume=unique?requestedResumeToken():"";
+    if(unique){
+      // Une reprise inconnue n'est PAS une demande de création de réponse.
+      // Seul le jeton privé émis dans cette session pour un nouveau répondant
+      // permet une création unique. Le marquer AVANT l'écriture protège aussi
+      // des erreurs réseau ambiguës et des doublons après actualisation.
+      const issued=getIssuedResume(resumeStorage());
+      if(!canCreateFromUniqueLink({issued,access:campaign.Jeton_acces,resume}))throw new Error(unavailableResumeMessage);
+      if(!claimResumeCreation(resumeStorage(),campaign.Jeton_acces,resume))throw new Error(unavailableResumeMessage);
+    }
     const code=uniqueCode("REP");
-    const now=Date.now()/1000,fields={Reponse_Code:code,Campagne_Code:campaign.id,Version_Code:vc,Statut:"Brouillon",Revision:1,Supprime_logiquement:false,Jeton_reprise:(isUniqueLinkCampaign(campaign)?requestedResumeToken():"")||generateResumeToken(),Jeton_acces_ACL:campaign.Jeton_acces,Date_creation:now,Date_modification:now};
+    const now=Date.now()/1000,fields={Reponse_Code:code,Campagne_Code:campaign.id,Version_Code:vc,Statut:"Brouillon",Revision:1,Supprime_logiquement:false,Jeton_reprise:resume||generateResumeToken(),Jeton_acces_ACL:campaign.Jeton_acces,Date_creation:now,Date_modification:now};
     await grist.docApi.applyUserActions([["AddRecord","REPONSES",null,fields]]);
     await refreshPersistenceRows();
     state.response=state.definition.responses.find(r=>codeOf(r.Reponse_Code)===codeOf(code))??null;
-    if(state.response && isUniqueLinkCampaign(campaign))setPendingUniqueResumeToken("");
+    if(!state.response)throw new Error(unreadableCreationMessage);
+    if(unique)setPendingUniqueResumeToken("");
   }
-  if(!state.response)throw new Error("La réponse a été créée mais n’est pas relisible dans cette session Grist.");
   const scope=principalPeriodScope();
   if(scope==="__aucune_periode__"|| (scope!==null && scope!=="" && !periodEditable(state.periodConfig,scope))){
     throw new Error("Sélectionnez une période autorisée avant d'enregistrer les questions générales.");
@@ -2867,27 +2887,55 @@ function responseHasPeriodizedFiches(){
 }
 function globalValidationForbidden(){return Boolean(state.periodConfig?.enabled || responseHasPeriodizedFiches());}
 async function finalizeResponse(){if(globalValidationForbidden())throw new Error("Validation globale indisponible : des fiches sont rattachées à des périodes. Elles restent enregistrées individuellement, sans verrouillage des archives.");await ensureResponse();await checkResponseRevision();const activeElements=state.definition.responseElements.filter(e=>String(e.Reponse_Code)===String(state.response.id)&&!isTrue(e.Supprime_logiquement));const actions=activeElements.map(e=>["UpdateRecord","ELEMENTS_REPONSE",e.id,{Statut:"Validé",Revision:Number(e.Revision||0)+1}]);const now=Date.now()/1000;actions.push(["UpdateRecord","REPONSES",state.response.id,{Statut:"Validé",Revision:Number(state.response.Revision||0)+1,Date_modification:now,Date_validation:now}]);await grist.docApi.applyUserActions(actions);await refreshPersistenceRows();state.response=state.definition.responses.find(r=>r.id===state.response.id);const h=hydrateResponse({REPONSES:state.definition.responses,ELEMENTS_REPONSE:state.definition.responseElements,VALEURS_REPONSE:state.definition.responseValues,SELECTIONS_REPONSE:state.definition.responseSelections},state.definition,state.response.Reponse_Code);state.fiches=h.fiches;state.principalElement=h.principalElement;}
-function showSaveError(e){state.saveError=String(e?.message??e);const node=document.querySelector("#status");if(node)node.innerHTML=`<div class="status-error">${escapeHtml(state.saveError)}</div>`;}
+function resumeRecoveryActionHtml(){
+  return [unavailableResumeMessage,unreadableCreationMessage].includes(state.saveError) && requestedResumeToken()
+    ? '<div style="margin-top:10px"><button type="button" class="btn btn-small" data-copy-recovery>Copier mon lien personnel de reprise</button></div>'
+    : "";
+}
+function bindResumeRecoveryAction(){
+  document.querySelector("#status [data-copy-recovery]")?.addEventListener("click",async event=>{
+    const button=event.currentTarget;
+    try{
+      const campaign=selectedCampaign(),token=requestedResumeToken();
+      const link=buildResumeUrl(campaignResumeBaseUrl(campaign,document.referrer),campaign.Jeton_acces,token);
+      await copyText(link);
+      button.textContent="✓ Lien copié";
+    }catch{button.textContent="Copie impossible : conservez le lien dans la barre d'adresse";}
+  });
+}
+function showSaveError(e){
+  state.saveError=String(e?.message??e);
+  const node=document.querySelector("#status");
+  if(node){node.innerHTML=`<div class="status-error">${escapeHtml(state.saveError)}${resumeRecoveryActionHtml()}</div>`;bindResumeRecoveryAction();}
+}
 
-function uniqueLinkAclVisibleResponse(){
-  let campaign;try{campaign=selectedCampaign()}catch{return null}
-  if(!isUniqueLinkCampaign(campaign))return null;
-  const rows=(state.definition?.responses??[]).filter(r=>{
+function visibleUniqueCampaignResponses(campaign){
+  return (state.definition?.responses??[]).filter(r=>{
     if(isTrue(r.Supprime_logiquement))return false;
     const raw=codeOf(r.Campagne_Code);
     return String(raw)===String(campaign.id)||String(raw)===String(codeOf(campaign.Campagne_Code));
   });
+}
+function uniqueLinkAclVisibleResponse(){
+  let campaign;try{campaign=selectedCampaign()}catch{return null}
+  if(!isUniqueLinkCampaign(campaign)||requestedResumeToken())return null;
+  const rows=visibleUniqueCampaignResponses(campaign);
   // With the LIEN_UNIQUE ACLs, a Reprise_ link exposes only its own response.
   // A bare public Acces_ link must expose none (including to OWNER; see ACL rule).
   return rows.length===1?rows[0]:null;
 }
 function ensureUniqueLinkPrivateResume(){
   let campaign;try{campaign=selectedCampaign()}catch{return false}
-  if(!isUniqueLinkCampaign(campaign)||requestedResumeToken()||uniqueLinkAclVisibleResponse())return false;
+  if(!isUniqueLinkCampaign(campaign)||requestedResumeToken())return false;
+  // Un propriétaire connecté peut voir toutes les réponses d'une campagne. Si
+  // son navigateur masque Reprise_ à l'iframe, on ne doit pas interpréter ce
+  // contexte ambigu comme une demande de nouveau brouillon.
+  if(visibleUniqueCampaignResponses(campaign).length>1)throw new Error("Plusieurs réponses sont visibles dans cette session Grist. Ouvrez le lien du questionnaire en navigation privée, déconnecté de Grist, afin d'éviter toute confusion entre répondants. Aucune réponse n'a été créée.");
+  if(uniqueLinkAclVisibleResponse())return false;
   const token=generateResumeToken();
-  setPendingUniqueResumeToken(token);
   const url=buildResumeUrl(campaignResumeBaseUrl(campaign,document.referrer),campaign.Jeton_acces,token);
-  try{const u=new URL(url);u.searchParams.set("style","singlePage");globalThis.top.location.href=u.toString();return true}catch{setPendingUniqueResumeToken("");return false}
+  if(!setPendingUniqueResumeToken(token,campaign.Jeton_acces))throw new Error("Le stockage de session du navigateur est indisponible. Pour éviter une réponse non récupérable, ouvrez le questionnaire dans un navigateur autorisant le stockage de session.");
+  try{const u=new URL(url);u.searchParams.set("style","singlePage");globalThis.top.location.href=u.toString();return true}catch{setPendingUniqueResumeToken("");throw new Error("Le lien privé n'a pas pu être ouvert. Aucune nouvelle réponse n'a été créée.")}
 }
 
 function renderDirectPreviewChooser(versions){
@@ -2925,7 +2973,14 @@ async function boot() {
     // answer is entered. The reload gives ACLs an individual key from the start.
     if(!state.previewMode && ensureUniqueLinkPrivateResume())return;
     const resumed=state.previewMode?null:(accessibleResponse(state.definition)||uniqueLinkAclVisibleResponse());
-    const rc=state.previewMode?null:(resumed?.Reponse_Code ?? state.selectedRecord?.Reponse_Code);
+    // Si la reprise ne retrouve pas sa réponse, ne pas afficher une fiche vide
+    // donnant l'illusion qu'il faut recommencer et ne pas créer un doublon.
+    if(!state.previewMode && requestedResumeToken() && !resumed){
+      const campaign=selectedCampaign();
+      const issued=getIssuedResume(resumeStorage());
+      if(!isUniqueLinkCampaign(campaign)||!canCreateFromUniqueLink({issued,access:campaign.Jeton_acces,resume:requestedResumeToken()}))throw new Error(unavailableResumeMessage);
+    }
+    const rc=state.previewMode?null:(resumed?.Reponse_Code ?? (requestedResumeToken()?null:state.selectedRecord?.Reponse_Code));
     if(rc){const h=hydrateResponse({REPONSES:state.definition.responses,ELEMENTS_REPONSE:state.definition.responseElements,VALEURS_REPONSE:state.definition.responseValues,SELECTIONS_REPONSE:state.definition.responseSelections},state.definition,rc); state.response=h.response; state.principalElement=h.principalElement; state.answers=h.principalAnswers; state.principalReadOnlyQuestions=h.principalReadOnlyQuestions||{}; state.fiches=h.fiches;}
     if(!state.previewMode)applyCampaignPersonalization();
     // Le mode permanent/classique est celui du questionnaire de la campagne
