@@ -1,3 +1,12 @@
+/* V4.4.19 - contraste répondant en mode sombre système/navigateur. */
+/* Le questionnaire possède une palette claire ; ne pas laisser les contrôles
+   natifs adopter un texte clair sur les surfaces blanches du formulaire. */
+:root { color-scheme: only light; }
+input, select, textarea { color:#262633; caret-color:#262633; }
+input::placeholder, textarea::placeholder { color:#676675; opacity:1; }
+select option, select optgroup { background:#fff; color:#262633; }
+button { color:inherit; }
+
 body { background:#f5f4f8; }
 #app { max-width:900px; margin:0 auto; padding:24px; }
 .card { background:white; border:1px solid #dedde5; border-radius:14px; padding:24px; box-shadow:0 2px 8px rgba(0,0,0,.04); }
