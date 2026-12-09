@@ -1,0 +1,21 @@
+/* Gristionnaire V4.4.22 — Compatibilite avec les preferences de theme sombre.
+ * Les modules utilisent volontairement une interface claire.
+ * Cette feuille n'affecte ni la saisie, ni les ACL, ni les donnees Grist.
+ * Chargee EN DERNIER : les couleurs propres aux boutons d'action et aux
+ * composants de chaque module conservent leur priorite CSS.
+ */
+:root { color-scheme: only light; }
+html, body { color-scheme: only light; }
+
+/* Valeurs de repli quand un navigateur applique son jeu de couleurs natif. */
+:where(body) { color: #1c2437; }
+:where(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
+  color: #1c2437;
+  background-color: #fff;
+  -webkit-text-fill-color: currentColor;
+  caret-color: currentColor;
+}
+:where(input, textarea)::placeholder { color: #64748b; opacity: 1; }
+:where(select option, select optgroup) { color: #1c2437; background-color: #fff; }
+:where(button) { color: #1c2437; }
+:where(dialog) { color: #1c2437; background-color: #fff; }
