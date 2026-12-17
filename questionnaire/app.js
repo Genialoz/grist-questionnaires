@@ -1,14 +1,6 @@
-import {safeRichUrl} from "../shared/rich-links.mjs";
-import {shouldHideEmptyReadOnlyText} from "../shared/masquer-texte-vide.mjs";
-import {normalizeDisplaySort, sortFicheRows} from "./fiche-display-sort.mjs";
-import {ficheIdentifier,ficheHeading} from "../shared/fiche-identifiant.js";
 import {rowsFromTable, sortByOrder, codeOf, evaluateCondition, isTrue, isRequiredQuestion, validateQuestion, cleanNumber, sumNumbers} from "../shared/grist-common.js";
 import {serializeAnswer, hydrateResponse, assertRevision, validateWholeResponse, generateResumeToken, findResponseByResumeToken} from "./persistence.js";
-import {getIssuedResume, issueResume, claimResumeCreation, clearIssuedResume, canCreateFromUniqueLink, unavailableResumeMessage, unreadableCreationMessage} from "./reprise-guard.mjs";
 import {writeWorkbook} from "./xlsx-lite.js";
-import {effectiveQuestion,matrixValidationErrors,validateConfiguredQuestion,coherenceResult} from "./validation.js";
-import {completionFromConfirmation,hasCompletionBadges} from "./badge-completion.mjs";
-import {readPeriodConfiguration, periodSelectionHtml, periodLabel, periodForNewFiche, periodEditable, periodCanChangeStructure, periodMatches} from "./periodes.js";
 
 export const TABLES = [
   "VERSIONS_QUESTIONNAIRES","PAGES","SECTIONS","QUESTIONS","TYPES_FICHES","FILTRES_TYPES_FICHES",
@@ -16,132 +8,11 @@ export const TABLES = [
   "CAMPAGNES","REPONSES","ELEMENTS_REPONSE","VALEURS_REPONSE","SELECTIONS_REPONSE"
 ];
 
-const state = { periodConfig:null, selectedPeriod:"", definition:null, answers:{}, principalReadOnlyQuestions:{}, fiches:{}, ficheEditor:null, subFicheEditor:null, pageIndex:0, pageHistory:[], diagnostics:[], selectedRecord:null, response:null, principalElement:null, principalDirty:false, saving:false, actionFeedback:"", actionFeedbackKind:"", actionFeedbackToken:0, saveError:"", statusMessage:"", validationJustCompleted:false, ficheListUi:{}, previewMode:false, debugEvents:[], openMultiSelect:"", comparison:{active:false,left:"",right:"",selected:[],reference:"",showDiff:false,showPercent:false,showTrend:false,optionsOpen:false,showChart:false,chartType:"bar",chartMetric:"",tableTotals:"auto",chartTotals:false} };
-
-
-function pageHistoryKey(page){return String(codeOf(page?.Page_Code)||page?.id||"");}
-function referenceOptionExclusive(question,code){try{const values=JSON.parse(String(question?.Modalites_ref_exclusives_JSON||"[]"));return Array.isArray(values)&&values.map(String).includes(String(code))}catch{return false}}
-function navigateToPage(vm,targetIndex,{record=true}={}){
-  if(!vm?.pages?.length||targetIndex<0||targetIndex>=vm.pages.length||targetIndex===state.pageIndex)return false;
-  if(record){
-    const key=pageHistoryKey(vm.pages[state.pageIndex]);
-    if(key&&state.pageHistory[state.pageHistory.length-1]!==key)state.pageHistory.push(key);
-  }
-  state.pageIndex=targetIndex;
-  return true;
-}
-function navigateToPreviousPage(vm){
-  while(state.pageHistory.length){
-    const key=state.pageHistory.pop();
-    const targetIndex=vm.pages.findIndex(p=>pageHistoryKey(p)===key);
-    if(targetIndex>=0&&targetIndex!==state.pageIndex){state.pageIndex=targetIndex;return true;}
-  }
-  if(state.pageIndex>0){state.pageIndex--;return true;}
-  return false;
-}
-function canNavigatePrevious(vm){
-  if(state.pageHistory.some(key=>vm.pages.some(p=>pageHistoryKey(p)===key)))return true;
-  return state.pageIndex>0;
-}
-// Une consultation d'archive verrouillée n'est pas une saisie en cours.
-// Les archives déverrouillées restent protégées contre l'abandon de modifications.
-function closeReadonlyArchiveEditor(){
-  if(!state.ficheEditor && !state.subFicheEditor)return true;
-  const config=state.periodConfig;
-  if(!config?.enabled)return false;
-  const selected=String(state.selectedPeriod||"");
-  const readonly=selected==="__historique__" || config.periods?.some(p=>
-    String(p.Periode_Code)===selected &&
-    String(p.Statut??"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase()==="cloturee" &&
-    !periodEditable(config,selected)
-  );
-  if(!readonly)return false;
-  state.ficheEditor=null;
-  state.subFicheEditor=null;
-  state.saveError="";
-  return true;
-}
-// Quitter une archive déverrouillée doit fermer son éditeur avant de changer de page.
-// Une confirmation protège les saisies non enregistrées ; refuser conserve la fiche ouverte.
-function closeArchiveEditorForNavigation(){
-  if(!state.ficheEditor && !state.subFicheEditor)return true;
-  if(closeReadonlyArchiveEditor())return true;
-  const config=state.periodConfig;
-  const period=config?.periods?.find(p=>String(p.Periode_Code)===String(state.selectedPeriod));
-  const closed=String(period?.Statut??"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase()==="cloturee";
-  if(!config?.enabled || !closed || !periodEditable(config,state.selectedPeriod))return false;
-  if(!globalThis.confirm?.("Quitter la fiche sans enregistrer les modifications ?\nLes changements non enregistrés seront perdus."))return false;
-  state.ficheEditor=null;
-  state.subFicheEditor=null;
-  state.saveError="";
-  return true;
-}
-function returnFromReadonlyArchiveHome(){
-  if(!closeReadonlyArchiveEditor())return false;
-  state.selectedPeriod=state.periodConfig?.defaultPeriod||state.periodConfig?.selectable?.[0]?.Periode_Code||"";
-  loadPrincipalForSelectedPeriod();
-  state.pageIndex=0;
-  state.pageHistory=[];
-  state.ficheListUi={};
-  state.saveError="";
-  render();
-  return true;
-}
-// La saisie générale d'une période ne doit jamais écraser celle d'une autre.
-// Un code nul correspond au mode classique ; "" désigne les réponses historiques.
-function principalPeriodScope(){
-  if(!state.periodConfig?.enabled)return null;
-  const selected=String(state.selectedPeriod||"");
-  if(selected==="__historique__")return "";
-  if(state.periodConfig.periods?.some(p=>String(p.Periode_Code)===selected))return selected;
-  return "__aucune_periode__";
-}
-function hydratedCurrentResponse(){
-  return hydrateResponse({REPONSES:state.definition.responses,ELEMENTS_REPONSE:state.definition.responseElements,VALEURS_REPONSE:state.definition.responseValues,SELECTIONS_REPONSE:state.definition.responseSelections},state.definition,state.response.Reponse_Code,principalPeriodScope());
-}
-function loadPrincipalForSelectedPeriod(){
-  if(!state.response||!state.definition)return;
-  const h=hydratedCurrentResponse();
-  state.principalElement=h.principalElement;
-  state.answers=h.principalAnswers;
-  state.principalReadOnlyQuestions=h.principalReadOnlyQuestions||{};
-  state.principalDirty=false;
-  applyCampaignPersonalization();
-}
-function beginActionFeedback(message){state.actionFeedback=message;state.actionFeedbackKind="busy";state.actionFeedbackToken++;}
-function clearActionFeedback(){state.actionFeedback="";state.actionFeedbackKind="";state.actionFeedbackToken++;}
-function showActionSuccess(message,delay=1400){
-  state.actionFeedback=message;state.actionFeedbackKind="success";const token=++state.actionFeedbackToken;render();
-  globalThis.setTimeout?.(()=>{if(state.actionFeedbackToken===token){state.actionFeedback="";state.actionFeedbackKind="";render();}},delay);
-}
+const state = { definition:null, answers:{}, fiches:{}, ficheEditor:null, subFicheEditor:null, pageIndex:0, diagnostics:[], selectedRecord:null, response:null, principalElement:null, principalDirty:false, saving:false, saveError:"", statusMessage:"", validationJustCompleted:false, ficheListUi:{}, previewMode:false, debugEvents:[], openMultiSelect:"" };
 
 function active(row) {
   const value = Object.prototype.hasOwnProperty.call(row ?? {}, "Actif") ? row.Actif : row?.Active;
   return value === undefined || value === null || value === "" || isTrue(value);
-}
-function campaignStatus(c){
-  const raw=String(c?.Statut??c?.Etat??"").trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"");
-  if(raw.includes("supprim"))return "Supprimée";
-  if(raw.includes("clot"))return "Clôturée";
-  if(raw.includes("brouillon"))return "Brouillon";
-  if(raw.includes("ouvert")||raw.includes("active")||raw.includes("publ"))return "Ouverte";
-  return active(c)?"Ouverte":"Brouillon";
-}
-function campaignDay(v){
-  if(v==null||v==="")return null;
-  if(typeof v==="number"&&Number.isFinite(v))return Math.floor(v/86400);
-  const m=String(v).match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if(m)return Math.floor(Date.UTC(Number(m[1]),Number(m[2])-1,Number(m[3]))/86400000);
-  const d=new Date(v);return Number.isNaN(d.getTime())?null:Math.floor(Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),d.getUTCDate())/86400000);
-}
-export function campaignAccessState(c,now=Date.now()){
-  const status=campaignStatus(c),today=Math.floor(now/86400000),open=campaignDay(c?.Date_ouverture),limit=campaignDay(c?.Date_limite);
-  if(status==="Supprimée")return{allowed:false,code:"deleted",message:"Ce lien n’est plus valide ou la campagne a été supprimée."};
-  if(status==="Brouillon")return{allowed:false,code:"draft",message:"Cette campagne n’est pas encore ouverte."};
-  if(status==="Clôturée")return{allowed:false,code:"closed",message:"Cette campagne est clôturée. Vous ne pouvez plus répondre."};
-  if(open!=null&&open>today)return{allowed:false,code:"not-open-yet",message:"Cette campagne n’est pas encore ouverte."};
-  if(limit!=null&&limit<today)return{allowed:false,code:"deadline",message:"Cette campagne est clôturée. La date limite de réponse est dépassée."};
-  return{allowed:true,code:"open",message:""};
 }
 export function resolveRefCode(value, rows, codeColumn) {
   const raw=codeOf(value);
@@ -159,48 +30,6 @@ function cssColor(value){const v=String(value||"").trim();return /^#[0-9a-f]{3,8
 function alignCss(v){const a=String(v||"").trim().toLowerCase();return a==="gauche"||a==="left"?"left":a==="centre"||a==="center"||a==="centré"?"center":a==="droite"||a==="right"?"right":""}
 function titleStyle(row,themeColor=""){const c=cssColor(row?.Couleur_titre)||cssColor(themeColor),parts=[],align=alignCss(row?.Alignement_titre);if(align)parts.push(`text-align:${align}`);if(c)parts.push(`color:${c}`);if(row?.Titre_gras)parts.push("font-weight:700");if(row?.Titre_souligne)parts.push("text-decoration:underline");const kind=String(row?.Style_titre||"").toLowerCase();if(kind==="encadre")parts.push("border:1px solid currentColor","padding:10px 14px","border-radius:8px");if(kind==="bandeau")parts.push("padding:10px 14px","border-radius:8px","background:color-mix(in srgb, currentColor 12%, transparent)");return parts.join(";")}
 function labelStyle(q){const parts=[],c=cssColor(q?.Couleur_libelle),align=alignCss(q?.Alignement_libelle);if(align)parts.push(`text-align:${align}`,"display:block");if(c)parts.push(`color:${c}`);if(q?.Libelle_gras)parts.push("font-weight:700");if(q?.Libelle_italique)parts.push("font-style:italic");if(q?.Libelle_souligne)parts.push("text-decoration:underline");return parts.join(";")}
-
-// HTML enrichi limité aux mises en forme autorisées. Les autres balises/attributs sont écartés.
-// Dans le sommaire (boutons), un lien doit être affiché comme texte,
-// pas comme une balise HTML ni comme un lien imbriqué dans un bouton.
-function richTextPlain(value){
- const raw=String(value??"");
- if(!/<[a-z][\s\S]*?>/i.test(raw))return raw;
- const t=document.createElement("template");t.innerHTML=raw;
- return String(t.content.textContent||"").replace(/\s+/g," ").trim();
-}
-function richTextHtml(value, allowLinks=true){
- const raw=String(value??"");
- if(!/<[a-z][\s\S]*?>/i.test(raw))return escapeHtml(raw).replace(/\n/g,"<br>");
- const template=document.createElement("template");template.innerHTML=raw;
- const allowed=new Set(["B","STRONG","I","EM","U","BR","SPAN","FONT","DIV","P","A"]);
- const allowedFonts=new Set(["Arial","Georgia","Verdana","Tahoma","Times New Roman","Courier New"]);
- const render=node=>{
-  if(node.nodeType===3)return escapeHtml(node.textContent);
-  if(node.nodeType!==1)return "";
-  const tag=node.tagName;if(!allowed.has(tag))return ["SCRIPT","STYLE","IFRAME","SVG","MATH","IMG","OBJECT"].includes(tag)?"":Array.from(node.childNodes).map(render).join("");
-  if(tag==="BR")return "<br>";
-  const content=Array.from(node.childNodes).map(render).join("");
-  if(tag==="A"){
-   const href=allowLinks?safeRichUrl(node.getAttribute("href")):null;
-   return href?`<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${content}</a>`:content;
-  }
-  if(tag==="DIV"||tag==="P")return `<span>${content}</span><br>`;
-  if(tag==="FONT"||tag==="SPAN"){
-   const css=[];const font=(node.getAttribute("face")||node.style.fontFamily||"").replace(/["']/g,"").trim();
-   if(allowedFonts.has(font))css.push(`font-family:${font}`);
-   const size=Number(node.getAttribute("size"));if(size>=1&&size<=7&&Number.isInteger(size))css.push(`font-size:${[0,10,13,16,18,24,32,48][size]}px`);
-   const fontSize=node.style.fontSize;if(/^(?:1[0-9]|2[0-8])px$/.test(fontSize))css.push(`font-size:${fontSize}`);
-   const color=(node.getAttribute("color")||node.style.color||"").trim();
-   if(/^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i.test(color))css.push(`color:${color}`);
-   if(node.style.textDecorationLine==="underline")css.push("text-decoration:underline");
-   return `<span${css.length?` style="${css.join(";")}"`:""}>${content}</span>`;
-  }
-  return `<${tag.toLowerCase()}>${content}</${tag.toLowerCase()}>`;
- };
- return Array.from(template.content.childNodes).map(render).join("");
-}
-
 function escapeHtml(v="") { return String(v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 function debugPush(type,data={}){
   state.debugEvents.push({heure:new Date().toLocaleTimeString(),type,...data});
@@ -282,44 +111,22 @@ function hasRealResponseContext(){return Boolean(requestedParam("Acces_")||reque
 function storedPreviewVersion(){
   try{return String(localStorage.getItem("gristionnaire.previewVersion")||"").trim()}catch{return ""}
 }
-const PREVIEW_GRANT_KEY="gristionnaire.previewGrant";
-const PREVIEW_GRANT_MAX_AGE_MS=30000;
-let previewGrantCache;
-function consumeAdminPreviewGrant(){
-  if(previewGrantCache!==undefined)return previewGrantCache;
-  previewGrantCache=null;
-  try{
-    const raw=localStorage.getItem(PREVIEW_GRANT_KEY);
-    localStorage.removeItem(PREVIEW_GRANT_KEY);
-    if(!raw)return null;
-    const grant=JSON.parse(raw),ts=Number(grant?.ts||0),version=String(grant?.version||"").trim();
-    if(!version||!ts||Date.now()-ts<0||Date.now()-ts>PREVIEW_GRANT_MAX_AGE_MS)return null;
-    previewGrantCache={version,ts,source:String(grant?.source||"admin")};
-    return previewGrantCache;
-  }catch{return null}
-}
 function hasExplicitResponseParams(){
   return Boolean(requestedParam("Acces_")||requestedParam("Reprise_")||requestedParam("Reprise")||requestedParam("Reponse_")||requestedParam("Campagne_"));
 }
-function hasDirectPreviewChoice(){
-  return Boolean(state.directPreviewVersion)&&!hasExplicitResponseParams()&&String(requestedParam("style")||"").toLowerCase()!=="singlepage";
-}
 function isInternalGristPreviewContext(){
-  // Les paramètres de l'URL Grist (Acces_, style...) ne sont pas transmis de
-  // façon fiable à l'iframe du widget. Un aperçu admin doit donc être autorisé
-  // par un ticket court et à usage unique créé juste avant l'ouverture.
-  return (hasDirectPreviewChoice()||Boolean(consumeAdminPreviewGrant())) && !hasExplicitResponseParams();
-}
-function isAdminPreviewContext(){
-  return Boolean(consumeAdminPreviewGrant());
+  // Le widget p/38 ouvert depuis Grist n'est pas un lien répondant singlePage.
+  // Les vrais liens générés (PERSONNALISE et LIEN_UNIQUE) utilisent singlePage.
+  return Boolean(storedPreviewVersion()) && !hasExplicitResponseParams() && String(requestedParam("style")||"").toLowerCase()!=="singlepage";
 }
 function requestedPreviewVersion(){
   const explicit=requestedParam("Apercu_")||requestedParam("Preview_");
   if(explicit)return explicit;
-  if(hasDirectPreviewChoice())return state.directPreviewVersion;
-  return consumeAdminPreviewGrant()?.version||"";
+  if(isInternalGristPreviewContext())return storedPreviewVersion();
+  if(hasRealResponseContext())return "";
+  return storedPreviewVersion();
 }
-function hasExplicitPreviewContext(){return Boolean(hasDirectPreviewChoice()||requestedParam("Apercu_")||requestedParam("Preview_")||consumeAdminPreviewGrant());}
+function hasExplicitPreviewContext(){return Boolean(requestedParam("Apercu_")||requestedParam("Preview_"));}
 function hasAclPersonalizedCampaignContext(def){
   // Acces_ is an ACL LinkKey and is not guaranteed to be exposed to the iframe.
   // A single PERSONNALISE campaign exposed by ACLs is therefore authoritative:
@@ -339,17 +146,6 @@ export async function loadDefinition(docApi, selectedRecord=null) {
   }
   let versions=loaded.VERSIONS_QUESTIONNAIRES.filter(active);
   let version=null;
-  // Opening the Grist page directly has no navigation ticket. Offer an explicit
-  // read-only choice only in a multi-campaign management context, never as a
-  // fallback for a singlePage/respondent link or an ACL-filtered empty campaign.
-  const directEntry=!hasExplicitResponseParams()&&String(requestedParam("style")||"").toLowerCase()!=="singlepage"&&(loaded.CAMPAGNES??[]).length>1;
-  if(directEntry&&!requestedPreviewVersion()&&versions.length){
-    const error=new Error("Choisissez la version du questionnaire à prévisualiser.");
-    error.code="preview_selection_required";
-    error.versions=versions.map(v=>({id:v.id,code:codeOf(v.Version_Code),title:String(v.Titre||v.Nom||v.Version_Code||`Version ${v.id}`),number:v.Numero_version}));
-    throw error;
-  }
-  if(directEntry&&hasDirectPreviewChoice())version=versions.find(v=>codeOf(v.Version_Code)===state.directPreviewVersion||String(v.id)===state.directPreviewVersion)??null;
   // Une reprise désigne une réponse précise : sa version est prioritaire sur tout
   // contexte de campagne, de session ou de sélection Grist.
   const resumeToken=requestedResumeToken();
@@ -362,31 +158,16 @@ export async function loadDefinition(docApi, selectedRecord=null) {
   // This avoids opening an unrelated questionnaire when an OWNER can read several campaigns/versions.
   const requestedAccess=requestedParam("Acces_");
   const accessCampaign=requestedAccess
-    ? (loaded.CAMPAGNES ?? []).find(c=>String(c.Jeton_acces??"").trim()===requestedAccess)
+    ? (loaded.CAMPAGNES ?? []).find(c=>active(c) && String(c.Jeton_acces??"").trim()===requestedAccess)
     : null;
-  // Un lien répondant portant explicitement Acces_ est autoritaire.
-  // Si son jeton ne correspond plus à une campagne active (campagne supprimée,
-  // désactivée ou lien révoqué), il ne faut surtout pas retomber sur une version
-  // disponible / l'aperçu interne : l'ancien lien doit être définitivement invalide.
-  if(requestedAccess && !accessCampaign){
-    throw new Error("Ce lien n’est plus valide ou la campagne a été supprimée.");
-  }
-  const aclVisibleCampaign=!requestedAccess && (loaded.CAMPAGNES??[]).length===1 && !isInternalGristPreviewContext()
-    ? (loaded.CAMPAGNES??[])[0]
-    : null;
-  const respondentCampaign=accessCampaign||aclVisibleCampaign;
-  if(respondentCampaign){
-    const gate=campaignAccessState(respondentCampaign);
-    if(!gate.allowed)throw new Error(gate.message);
-  }
-  const accessVersion=respondentCampaign?.Version_Code;
+  const accessVersion=accessCampaign?.Version_Code;
   if(!version && accessVersion!=null && accessVersion!==""){
     const c=resolveRefCode(accessVersion,versions,"Version_Code");
     version=versions.find(v=>codeOf(v.Version_Code)===c || String(v.id)===String(codeOf(accessVersion))) ?? null;
   }
   // LinkKey Acces_ may be hidden from widget JS. If ACLs expose exactly one
   // active campaign, its version is authoritative over stale preview context.
-  const aclCampaigns=(loaded.CAMPAGNES??[]).filter(c=>campaignAccessState(c).allowed);
+  const aclCampaigns=(loaded.CAMPAGNES??[]).filter(active);
   // En aperçu interne p/38, la simple visibilité ACL d'une campagne LIEN_UNIQUE
   // ne doit jamais imposer sa version : le Concepteur (previewVersion) reste prioritaire.
   // Sur un vrai lien répondant singlePage, isInternalGristPreviewContext() est faux
@@ -399,21 +180,16 @@ export async function loadDefinition(docApi, selectedRecord=null) {
     version=versions.find(v=>codeOf(v.Version_Code)===c || String(v.id)===String(codeOf(av))) ?? null;
   }
   const previewVersion=requestedPreviewVersion();
-  const singlePage=String(requestedParam("style")||"").toLowerCase()==="singlepage";
-  const respondentSignal=Boolean(resumeResponse||accessCampaign||aclVisibleCampaign||requestedAccess||requestedResumeToken()||requestedParam("Reponse_")||requestedParam("Campagne_"));
-  if(!version && singlePage && !previewVersion && !respondentSignal){
-    throw new Error("Ce lien n’est plus valide ou la campagne n’est plus accessible.");
-  }
   if(!version && previewVersion){
     version=versions.find(v=>codeOf(v.Version_Code)===previewVersion || String(v.id)===previewVersion) ?? null;
   }
-  // Sécurité : ne jamais choisir une version par défaut quand aucun contexte
-  // répondant ou aperçu admin n'a été résolu. Sur les pages Grist, le LinkKey
-  // (Acces_) peut être invisible au widget ; un fallback vers versions[0] ferait
-  // alors réapparaître un questionnaire via un ancien lien révoqué.
-  // Les contextes légitimes ont déjà résolu `version` ci-dessus : reprise,
-  // campagne visible par ACL ou ticket d’aperçu administrateur.
-  if (!version) throw new Error("Ce lien n’est plus valide ou la campagne n’est plus accessible.");
+  const candidate = selectedRecord && (selectedRecord.Version_Code ?? selectedRecord.version_Code ?? selectedRecord.id);
+  if (!version && candidate != null) {
+    const c=codeOf(candidate);
+    version=versions.find(v => codeOf(v.Version_Code)===c || String(v.id)===c) ?? null;
+  }
+  version ??= versions.find(v => /brouillon|active|publi/i.test(String(v.Statut ?? ""))) ?? versions[0] ?? null;
+  if (!version) throw new Error("Aucune version de questionnaire disponible.");
   const vc=codeOf(version.Version_Code);
   const byVersion = rows => rows.filter(r => !("Version_Code" in r) || resolveRefCode(r.Version_Code, versions, "Version_Code")===vc);
   const versionQuestions=byVersion(loaded.QUESTIONS).filter(active);
@@ -434,7 +210,7 @@ export async function loadDefinition(docApi, selectedRecord=null) {
     conditions:byVersion(loaded.CONDITIONS).filter(active),
     rules:normalizeRules(loaded),
     choiceFilters:loaded.FILTRES_CHOIX.filter(active),
-    campaigns:byVersion(loaded.CAMPAGNES),
+    campaigns:byVersion(loaded.CAMPAGNES).filter(active),
     responses:loaded.REPONSES,
     responseElements:loaded.ELEMENTS_REPONSE,
     responseValues:loaded.VALEURS_REPONSE,
@@ -454,21 +230,7 @@ function conditionVisible(conditionCode, def, answers, diagnostics) {
 
 function choiceFiltersForQuestion(q,def) {
   const qc=codeOf(q.Question_Code);
-  return sortByOrder((def.choiceFilters ?? []).filter(f=>{
-    if (!active(f)) return false;
-    // Les références Grist identifient une question précise, pas uniquement son code
-    // (qui peut être réutilisé dans une autre version du questionnaire).
-    const target=def.questions.find(x=>String(x.id)===String(f.Question_Code));
-    if (target ? String(target.id)!==String(q.id) : resolveRefCode(f.Question_Code,def.questions,"Question_Code")!==qc) return false;
-    // Un filtre pointant vers une question absente de cette version ne doit
-    // jamais effacer la sélection de l'utilisateur.
-    if (String(f.Source??"Question")==="Question") {
-      const source=def.questions.find(x=>String(x.id)===String(f.Question_source_Code))
-        ?? def.questions.find(x=>codeOf(x.Question_Code)===codeOf(f.Question_source_Code));
-      if (!source) return false;
-    }
-    return true;
-  }));
+  return sortByOrder((def.choiceFilters ?? []).filter(f=>active(f) && resolveRefCode(f.Question_Code,def.questions,"Question_Code")===qc));
 }
 
 function hierarchyCodes(rows,codeCol,parentCol,start,mode) {
@@ -519,7 +281,7 @@ export function optionsFor(q, def, answers={}) {
   const qc=codeOf(q.Question_Code);
   const local=sortByOrder(def.choices.filter(c=>resolveRefCode(c.Question_Code,def.questions,"Question_Code")===qc))
     .filter(c=>conditionVisible(c.Condition_Code,def,answers,[]))
-    .map(c=>({value:codeOf(c.Choix_Code),label:first(c,["Libelle","Libellé","Valeur","Choix_Code"],codeOf(c.Choix_Code)),source:"choice",rowId:c.id,exclusive:isTrue(c.Exclusif),...columnPolicy(c)}));
+    .map(c=>({value:codeOf(c.Choix_Code),label:first(c,["Libelle","Libellé","Valeur","Choix_Code"],codeOf(c.Choix_Code)),source:"choice",rowId:c.id,exclusive:isTrue(c.Exclusif)}));
   const rc=resolveRefCode(q.Referentiel_Code,def.referentials,"Referentiel_Code");
   let refs=[];
   if (rc) {
@@ -527,10 +289,10 @@ export function optionsFor(q, def, answers={}) {
     const source=String(ref?.Type_source ?? "VALEURS_REFERENTIELS").trim().toUpperCase();
     if (source==="STRUCTURES") {
       const rows=sortByOrder((def.structures ?? []).filter(active));
-      refs=applyChoiceFilters(q,def,answers,rows.map(v=>({value:codeOf(v.Structure_Code),label:first(v,["Nom","Libelle","Libellé","Structure_Code"],codeOf(v.Structure_Code)),source:"structure",rowId:v.id,exclusive:referenceOptionExclusive(q,codeOf(v.Structure_Code))})),rows,"Structure_Code","Parent_Code");
+      refs=applyChoiceFilters(q,def,answers,rows.map(v=>({value:codeOf(v.Structure_Code),label:first(v,["Nom","Libelle","Libellé","Structure_Code"],codeOf(v.Structure_Code)),source:"structure",rowId:v.id,exclusive:false})),rows,"Structure_Code","Parent_Code");
     } else if (source==="VALEURS_REFERENTIELS") {
       const rows=sortByOrder(def.referentialValues.filter(v=>resolveRefCode(v.Referentiel_Code,def.referentials,"Referentiel_Code")===rc && active(v)));
-      refs=applyChoiceFilters(q,def,answers,rows.map(v=>({value:codeOf(v.ValeurRef_Code),label:first(v,["Libelle","Libellé","Valeur","ValeurRef_Code"],codeOf(v.ValeurRef_Code)),source:"reference",rowId:v.id,exclusive:referenceOptionExclusive(q,codeOf(v.ValeurRef_Code))})),rows,"ValeurRef_Code","Parent_Code");
+      refs=applyChoiceFilters(q,def,answers,rows.map(v=>({value:codeOf(v.ValeurRef_Code),label:first(v,["Libelle","Libellé","Valeur","ValeurRef_Code"],codeOf(v.ValeurRef_Code)),source:"reference",rowId:v.id,exclusive:false})),rows,"ValeurRef_Code","Parent_Code");
     }
   }
   const seen=new Set();
@@ -561,11 +323,7 @@ export function saveDraftFiche(targetState) {
   const editor=targetState.ficheEditor;
   if (!editor) return null;
   const list=targetState.fiches[editor.typeCode] ??= [];
-  const previous=editor.index===null?null:list[editor.index];
-  const saved={
-    answers:{...editor.answers},
-    elementId:previous?.elementId ?? `preview-fiche-${Date.now()}-${Math.random().toString(36).slice(2,8)}`
-  };
+  const saved={answers:{...editor.answers}};
   if (editor.index===null) list.push(saved); else list[editor.index]=saved;
   targetState.ficheEditor=null;
   return saved;
@@ -586,17 +344,12 @@ export function buildRepeatableTypes(def, pageCode) {
       resolveRefCode(q.Page_Code,def.pages,"Page_Code")===pageCode
     ));
     return {
-      code,parentCode,conditionCode:resolveRefCode(type.Condition_Code,def.conditions,"Condition_Code"),
+      code,parentCode,
       labelSingular:first(type,["Libelle_singulier","Libellé_singulier","Libelle","Nom"],"Fiche"),
       labelPlural:first(type,["Libelle_pluriel","Libellé_pluriel"],"Fiches"),
-       Masquer_identifiant:type.Masquer_identifiant,
-       Prefixe_identifiant:type.Prefixe_identifiant,
-      addButtonLabel:first(type,["Libelle_bouton_ajout"],""),
       counterLabel:first(type,["Libelle_compteur"],""),
       emptyMessage:first(type,["Message_aucune_fiche"],""),
       filterThreshold:(()=>{const n=Number(type.Seuil_affichage_filtres);return !Number.isFinite(n)||n<=0?5:Math.floor(n)})(),
-      defaultSort:normalizeDisplaySort(type.Tri_affichage_defaut),
-      showSortControl:!isTrue(type.Masquer_selecteur_tri),
       filterConfigDefined:(def.ficheFilters ?? []).some(f=>resolveRefCode(f.TypeFiche_Code,def.ficheTypes,"TypeFiche_Code")===code),
       filterRows:sortByOrder((def.ficheFilters ?? []).filter(f=>active(f)&&resolveRefCode(f.TypeFiche_Code,def.ficheTypes,"TypeFiche_Code")===code)),
       minimum:Number(type.Minimum || 0),
@@ -613,53 +366,17 @@ export function buildRepeatableTypes(def, pageCode) {
   return all.filter(t=>!t.parentCode);
 }
 
-// Les conditions des fiches utilisent le même moteur ET/OU que les pages.
-// Un échec ou une référence inconnue masque la fiche (jamais de suppression).
-export function ficheTypeVisible(type,def,context={}){
-  const raw=type?.conditionCode??type?.Condition_Code;
-  if(!codeOf(raw))return true;
-  return conditionVisible(raw,def,context,[]);
-}
-function visibleChildTypes(parentType,def,context){return (parentType.children??[]).filter(t=>ficheTypeVisible(t,def,context));}
 function findRepeatableType(types,code){for(const t of types??[]){if(t.code===code)return t;const c=findRepeatableType(t.children,code);if(c)return c;}return null;}
-function parentElementIdFromDataset(value){const raw=String(value??"").trim();if(/^\d+$/.test(raw))return Number(raw);return raw;}
 function childFiches(type,parentFiche){return (state.fiches[type.code]??[]).filter(f=>String(f.parentElementId??"")===String(parentFiche?.elementId??""));}
-function subFicheOverview(parentType,parentFiche){
-  const children=visibleChildTypes(parentType,state.definition,{...state.answers,...(parentFiche?.answers??{}),...(state.ficheEditor?.answers??{})});
-  if(!children.length)return "";
-  const rows=children.map(type=>{
-    const count=parentFiche?.elementId?childFiches(type,parentFiche).length:0;
-    const minimum=Number(type.minimum||0);
-    const incomplete=minimum>0&&count<minimum;
-    const label=count===1?type.labelSingular:type.labelPlural;
-    return `<span class="subfiche-overview-item${incomplete?" is-incomplete":""}"><strong>${escapeHtml(label)} :</strong> ${count}${minimum>0?` / min. ${minimum}`:""}${incomplete?` <em>À compléter</em>`:""}</span>`;
-  }).join("");
-  return `<div class="subfiche-overview" aria-label="Sous-fiches de cette fiche"><span class="subfiche-overview-title">Sous-fiches</span>${rows}</div>`;
-}
-function pendingSubFiches(parentType){
-  const children=visibleChildTypes(parentType,state.definition,{...state.answers,...(state.ficheEditor?.answers??{})});
-  if(!children.length)return "";
-  return `<div class="subfiches-pending"><div class="subfiches-pending-title">Sous-fiches</div><p>Cette fiche comporte des sous-fiches. Enregistrez d’abord la fiche pour pouvoir les renseigner.</p><div class="subfiches-pending-list">${children.map(type=>`<span>${escapeHtml(type.labelPlural)}${Number(type.minimum||0)>0?` — minimum ${Number(type.minimum||0)}`:""}</span>`).join("")}</div></div>`;
-}
 function renderSubFiches(parentType,parentFiche,readOnly=false){
   if(!parentFiche?.elementId || !(parentType.children??[]).length) return "";
-  const context={...state.answers,...(parentFiche.answers??{}),...(state.ficheEditor?.answers??{})};
-  const childTypes=visibleChildTypes(parentType,state.definition,context);
-  if(!childTypes.length)return "";
-  return `<div class="subfiches subfiches-inline">${childTypes.map(type=>{
+  return `<div class="subfiches subfiches-inline">${parentType.children.map(type=>{
     const list=childFiches(type,parentFiche);
-    // Tri visuel seulement : index désigne toujours la position d'origine pour Modifier / Supprimer.
-    const displayRows=filterAndSortFiches(list, {
-      ...(state.ficheListUi?.[type.code]??{}),
-      defaultSort:type.defaultSort,
-      titleForFiche:(fiche,index)=>ficheCardText(type,state.definition,fiche,index).title
-    });
-    const cards=displayRows.map(({fiche,index})=>{const card=ficheCardText(type,state.definition,fiche,index),locked=readOnly||fiche.readOnlyImport||!periodEditable(state.periodConfig,fiche.periodeCode||parentFiche.periodeCode);return `<article class="fiche-card subfiche-card${fiche.readOnlyImport?" imported-readonly-card":""}"><div class="fiche-card-main"><strong class="fiche-title">${escapeHtml(card.title)}</strong>${card.identifier?`<div class="fiche-identifier">${escapeHtml(card.identifier)}</div>`:""}${fiche.readOnlyImport?`<span class="import-readonly-badge">Lecture seule</span>`:""}${card.summaries.length?`<div class="fiche-summary">${card.summaries.map(i=>`<div><span class="fiche-summary-label">${escapeHtml(i.label)} :</span> ${escapeHtml(i.value)}</div>`).join("")}</div>`:""}</div><div class="fiche-actions"><button type="button" class="btn btn-small" data-edit-subfiche="${escapeHtml(type.code)}" data-parent-element="${parentFiche.elementId}" data-sub-index="${index}">${locked?"Consulter":"Modifier"}</button>${!locked&&periodCanChangeStructure(state.periodConfig,fiche.periodeCode||parentFiche.periodeCode)&&canAddFiche(type,list)?`<button type="button" class="btn btn-small" data-duplicate-subfiche="${escapeHtml(type.code)}" data-parent-element="${parentFiche.elementId}" data-sub-index="${index}">Dupliquer</button>`:""}${!locked&&periodCanChangeStructure(state.periodConfig,fiche.periodeCode||parentFiche.periodeCode)&&type.allowDelete?`<button type="button" class="btn btn-small" data-delete-subfiche="${escapeHtml(type.code)}" data-parent-element="${parentFiche.elementId}" data-sub-index="${index}">Supprimer</button>`:""}</div></article>`}).join("");
-    const canAdd=!readOnly&&!parentFiche.readOnlyImport&&periodCanChangeStructure(state.periodConfig,parentFiche.periodeCode)&&type.allowAdd&&(type.maximum==null||list.length<type.maximum);
+    const cards=list.map((fiche,index)=>{const card=ficheCardText(type,state.definition,fiche,index);return `<article class="fiche-card subfiche-card"><div class="fiche-card-main"><strong class="fiche-title">${escapeHtml(card.title)}</strong>${card.summaries.length?`<div class="fiche-summary">${card.summaries.map(i=>`<div><span class="fiche-summary-label">${escapeHtml(i.label)} :</span> ${escapeHtml(i.value)}</div>`).join("")}</div>`:""}</div><div class="fiche-actions"><button type="button" class="btn btn-small" data-edit-subfiche="${escapeHtml(type.code)}" data-parent-element="${parentFiche.elementId}" data-sub-index="${index}">${readOnly?"Consulter":"Modifier"}</button>${!readOnly&&type.allowDelete?`<button type="button" class="btn btn-small" data-delete-subfiche="${escapeHtml(type.code)}" data-parent-element="${parentFiche.elementId}" data-sub-index="${index}">Supprimer</button>`:""}</div></article>`}).join("");
+    const canAdd=!readOnly&&type.allowAdd&&(type.maximum==null||list.length<type.maximum);
     const ed=state.subFicheEditor?.typeCode===type.code&&String(state.subFicheEditor.parentElementId)===String(parentFiche.elementId)?state.subFicheEditor:null;
-    const editedFiche=ed&&ed.index!=null?list[ed.index]:null,editorLocked=readOnly||Boolean(editedFiche?.readOnlyImport)||(!!editedFiche&&!periodEditable(state.periodConfig,editedFiche.periodeCode||parentFiche.periodeCode));
-    const editorHtml=ed?`<div class="fiche-editor subfiche-editor${editorLocked?" imported-readonly-card":""}" data-subfiche-editor="${escapeHtml(type.code)}"><h4>${editorLocked?`Consulter ${escapeHtml(type.labelSingular.toLowerCase())}`:ed.index==null?`Ajouter ${escapeHtml(type.labelSingular.toLowerCase())}`:`Modifier ${escapeHtml(type.labelSingular.toLowerCase())}`}</h4>${visibleFicheQuestions(type,state.definition,{...state.answers,...(state.ficheEditor?.answers??{}),...ed.answers}).map(q=>renderFicheField(q,ed.answers,editorLocked||isTrue(editedFiche?.readOnlyQuestions?.[codeOf(q.Question_Code)]),{...state.answers,...(state.ficheEditor?.answers??{}),...ed.answers})).join("")}${editorLocked?`<div class="import-readonly-note">Sous-fiche en lecture seule</div>`:`<div class="fiche-validation-summary" data-subfiche-validation-summary role="alert" hidden></div>`}<div class="fiche-editor-actions"><button type="button" class="btn" data-cancel-subfiche>${editorLocked?"Fermer":"Annuler"}</button>${editorLocked?"":`<button type="button" class="btn btn-primary" data-save-subfiche>Enregistrer la sous-fiche</button>`}</div></div>`:"";
-    return `<section class="repeatable subfiche-group" data-subfiche-group="${escapeHtml(type.code)}"><div class="repeatable-heading"><h4>${escapeHtml(type.labelPlural)}</h4><span>${list.length}${type.counterLabel?` ${escapeHtml(type.counterLabel)}`:""}</span></div>${cards||`<p class="empty-fiches">${escapeHtml(type.emptyMessage||`Aucun ${type.labelSingular.toLowerCase()} saisi.`)}</p>`}${canAdd&&!ed?`<button type="button" class="btn btn-primary btn-small" data-add-subfiche="${escapeHtml(type.code)}" data-parent-element="${parentFiche.elementId}">+ ${escapeHtml(type.addButtonLabel||`Ajouter un ${type.labelSingular.toLowerCase()}`)}</button>`:""}${editorHtml}</section>`;
+    const editorHtml=ed?`<div class="fiche-editor subfiche-editor" data-subfiche-editor="${escapeHtml(type.code)}"><h4>${ed.index==null?`Ajouter ${escapeHtml(type.labelSingular.toLowerCase())}`:`Modifier ${escapeHtml(type.labelSingular.toLowerCase())}`}</h4>${visibleFicheQuestions(type,state.definition,{...state.answers,...(state.ficheEditor?.answers??{}),...ed.answers}).map(q=>renderFicheField(q,ed.answers)).join("")}<div class="fiche-validation-summary" data-subfiche-validation-summary role="alert" hidden></div><div class="fiche-editor-actions"><button type="button" class="btn" data-cancel-subfiche>Annuler</button><button type="button" class="btn btn-primary" data-save-subfiche>Enregistrer la sous-fiche</button></div></div>`:"";
+    return `<section class="repeatable subfiche-group" data-subfiche-group="${escapeHtml(type.code)}"><div class="repeatable-heading"><h4>${escapeHtml(type.labelPlural)}</h4><span>${list.length}${type.counterLabel?` ${escapeHtml(type.counterLabel)}`:""}</span></div>${cards||`<p class="empty-fiches">${escapeHtml(type.emptyMessage||`Aucun ${type.labelSingular.toLowerCase()} saisi.`)}</p>`}${canAdd&&!ed?`<button type="button" class="btn btn-primary btn-small" data-add-subfiche="${escapeHtml(type.code)}" data-parent-element="${parentFiche.elementId}">+ Ajouter un ${escapeHtml(type.labelSingular.toLowerCase())}</button>`:""}${editorHtml}</section>`;
   }).join("")}</div>`;
 }
 
@@ -678,8 +395,8 @@ export function visibleFicheQuestions(type, def, answers={}) {
   const questions=authoritative.length ? authoritative : (type.questions ?? []);
   applySingleChoiceAutomation(def,answers);
   return questions
-    .filter(q=>!isTrue(q.Masquee) && !isTrue(q.Est_ligne_matrice) && displayBlockKind(q)!=="toc" && displayBlockKind(q)!=="indicators" && conditionVisible(q.Condition_affichage_Code,def,answers,diagnostics) && !shouldAutoHideSingleChoice(q,def,answers) && !shouldHideEmptyReadOnlyText(q,answers))
-    .map(q=>({...effectiveQuestion(q,def,answers),options:optionsFor(q,def,answers)}));
+    .filter(q=>!isTrue(q.Masquee) && !isTrue(q.Est_ligne_matrice) && !isDisplayBlock(q) && conditionVisible(q.Condition_affichage_Code,def,answers,diagnostics) && !shouldAutoHideSingleChoice(q,def,answers))
+    .map(q=>({...q,options:optionsFor(q,def,answers)}));
 }
 
 export function buildViewModel(def, answers={}) {
@@ -695,8 +412,8 @@ export function buildViewModel(def, answers={}) {
           !resolveRefCode(q.TypeFiche_Code,def.ficheTypes,"TypeFiche_Code") &&
           !isTrue(q.Est_ligne_matrice)
         ))
-          .filter(q=>!isTrue(q.Masquee) && conditionVisible(q.Condition_affichage_Code,def,answers,diagnostics) && !shouldAutoHideSingleChoice(q,def,answers) && !shouldHideEmptyReadOnlyText(q,answers))
-          .map(q=>({...effectiveQuestion(q,def,answers), options:optionsFor(q,def,answers)}));
+          .filter(q=>!isTrue(q.Masquee) && conditionVisible(q.Condition_affichage_Code,def,answers,diagnostics) && !shouldAutoHideSingleChoice(q,def,answers))
+          .map(q=>({...q, options:optionsFor(q,def,answers)}));
         return {...section,questions};
       });
     return {...page,sections,repeatableTypes:buildRepeatableTypes(def,pc)};
@@ -730,15 +447,15 @@ function exportQuestionHtml(q,answers={}){
   const qc=codeOf(q.Question_Code),label=first(q,["Libelle","Libellé","Titre"],qc);
   if(matrixKind(q)){
     const model=exportMatrixModel(q,answers),has=model.body.some(r=>r.slice(1).some(exportHasValue));if(!has)return "";
-    return `<div class="q"><div class="ql">${richTextHtml(label)}</div><table><thead><tr>${model.headers.map(h=>`<th>${escapeHtml(h)}</th>`).join("")}</tr></thead><tbody>${model.body.map(r=>`<tr>${r.map((v,i)=>`<${i?"td":"th"}>${escapeHtml(v)}</${i?"td":"th"}>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+    return `<div class="q"><div class="ql">${escapeHtml(label)}</div><table><thead><tr>${model.headers.map(h=>`<th>${escapeHtml(h)}</th>`).join("")}</tr></thead><tbody>${model.body.map(r=>`<tr>${r.map((v,i)=>`<${i?"td":"th"}>${escapeHtml(v)}</${i?"td":"th"}>`).join("")}</tr>`).join("")}</tbody></table></div>`;
   }
   const value=answers?.[qc];if(!exportHasValue(value))return "";
-  return `<div class="q"><div class="ql">${richTextHtml(label)}</div><div class="qa">${escapeHtml(exportAnswerLabel(q,value,answers)).replace(/\n/g,"<br>")}</div></div>`;
+  return `<div class="q"><div class="ql">${escapeHtml(label)}</div><div class="qa">${escapeHtml(exportAnswerLabel(q,value,answers)).replace(/\n/g,"<br>")}</div></div>`;
 }
 function exportFicheHtml(type,fiche,index){
   const combined={...state.answers,...(fiche.answers??{})},questions=visibleFicheQuestions(type,state.definition,combined),content=questions.map(q=>exportQuestionHtml(q,fiche.answers??{})).join("");
   const children=(type.children??[]).map(child=>{const list=childFiches(child,fiche);if(!list.length)return "";return `<div class="sub"><h5>${escapeHtml(child.labelPlural)}</h5>${list.map((f,i)=>exportFicheHtml(child,f,i)).join("")}</div>`}).join("");
-  const card=ficheCardText(type,state.definition,fiche,index);return `<article class="fiche"><h4>${escapeHtml(ficheHeading(card.identifier,card.title))}</h4>${content||'<div class="empty">Aucune réponse renseignée.</div>'}${children}</article>`;
+  const card=ficheCardText(type,state.definition,fiche,index);return `<article class="fiche"><h4>${escapeHtml(card.identifier)} — ${escapeHtml(card.title)}</h4>${content||'<div class="empty">Aucune réponse renseignée.</div>'}${children}</article>`;
 }
 function individualExportModel(){
   if(!state.response)throw new Error("Aucune réponse n’est chargée.");
@@ -747,112 +464,44 @@ function individualExportModel(){
 }
 function exportDate(v){if(v==null||v==="")return "";const n=Number(v),d=Number.isFinite(n)?new Date(n<1e12?n*1000:n):new Date(v);return isNaN(d)?String(v):d.toLocaleString("fr-FR");}
 function individualPrintHtml(){
-  const m=individualExportModel(),pages=m.vm.pages.map(page=>{const sections=page.sections.map(sec=>{const qs=sec.questions.map(q=>exportQuestionHtml(q,state.answers)).join("");const st=first(sec,["Titre","Libelle","Libellé","Nom"],"");return (qs?`<section>${st?`<h3>${richTextHtml(st)}</h3>`:""}${qs}</section>`:"")}).join("");const fiches=(page.repeatableTypes??[]).map(type=>{const list=(state.fiches[type.code]??[]).filter(f=>!f.parentElementId);if(!list.length)return "";return `<section><h3>${escapeHtml(type.labelPlural)}</h3>${list.map((f,i)=>exportFicheHtml(type,f,i)).join("")}</section>`}).join("");if(!sections&&!fiches)return "";return `<div class="page"><h2>${richTextHtml(first(page,["Titre","Libelle","Libellé","Nom"],codeOf(page.Page_Code)))}</h2>${sections}${fiches}</div>`}).join("");
+  const m=individualExportModel(),pages=m.vm.pages.map(page=>{const sections=page.sections.map(sec=>{const qs=sec.questions.map(q=>exportQuestionHtml(q,state.answers)).join("");const st=first(sec,["Titre","Libelle","Libellé","Nom"],"");return (qs?`<section>${st?`<h3>${escapeHtml(st)}</h3>`:""}${qs}</section>`:"")}).join("");const fiches=(page.repeatableTypes??[]).map(type=>{const list=(state.fiches[type.code]??[]).filter(f=>!f.parentElementId);if(!list.length)return "";return `<section><h3>${escapeHtml(type.labelPlural)}</h3>${list.map((f,i)=>exportFicheHtml(type,f,i)).join("")}</section>`}).join("");if(!sections&&!fiches)return "";return `<div class="page"><h2>${escapeHtml(first(page,["Titre","Libelle","Libellé","Nom"],codeOf(page.Page_Code)))}</h2>${sections}${fiches}</div>`}).join("");
   return `<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>${escapeHtml(m.title)}</title><style>@page{size:A4;margin:15mm}*{box-sizing:border-box}body{font:11pt Arial,sans-serif;color:#222;line-height:1.35}h1{font-size:22pt;margin:0 0 4mm}h2{font-size:16pt;border-bottom:2px solid #444;padding-bottom:2mm;margin-top:9mm}h3{font-size:13pt;margin:6mm 0 3mm}h4{font-size:11.5pt;margin:0 0 3mm}.meta{background:#f3f4f6;padding:4mm;border-radius:2mm;margin:0 0 7mm}.q{break-inside:avoid;page-break-inside:avoid;margin:0 0 4mm}.ql{font-weight:700;margin-bottom:1mm;break-after:avoid;page-break-after:avoid}.qa{padding:2.5mm 3mm;background:#f7f7f7;border-left:3px solid #777;white-space:normal;break-inside:avoid;page-break-inside:avoid}.fiche{break-inside:auto;page-break-inside:auto;border:1px solid #bbb;border-radius:2mm;padding:4mm;margin:0 0 5mm}.fiche h4{break-after:avoid;page-break-after:avoid}.sub{margin:4mm 0 0 5mm;border-left:2px solid #bbb;padding-left:4mm}table{width:100%;border-collapse:collapse;margin-top:2mm;font-size:9.5pt;break-inside:auto;page-break-inside:auto}thead{display:table-header-group}tr{break-inside:avoid;page-break-inside:avoid}th,td{border:1px solid #bbb;padding:2mm;text-align:left;vertical-align:top}thead th{background:#eee}.empty{font-style:italic;color:#666}@media print{button{display:none}}</style></head><body><h1>${escapeHtml(m.title)}</h1><div class="meta">${m.campaignTitle?`<div><strong>Campagne :</strong> ${escapeHtml(m.campaignTitle)}</div>`:""}<div><strong>Réponse :</strong> ${escapeHtml(m.responseCode)}</div><div><strong>Statut :</strong> ${escapeHtml(m.status)}</div>${m.validated?`<div><strong>Validation :</strong> ${escapeHtml(exportDate(m.validated))}</div>`:""}${m.modified?`<div><strong>Dernière modification :</strong> ${escapeHtml(exportDate(m.modified))}</div>`:""}</div>${pages}<script>window.addEventListener('load',()=>setTimeout(()=>window.print(),150));<\/script></body></html>`;
 }
-function exportMyPdf(){
-  if(state.periodConfig?.enabled){
-    const selected=String(state.selectedPeriod||"");
-    if(!(state.periodConfig.selectable||[]).some(p=>String(p.Periode_Code)===selected)){
-      alert("Sélectionnez une période ouverte pour télécharger ses réponses.");return;
-    }
-    exportPeriodPdf(selected);return;
-  }
-  try{const w=window.open("","_blank");if(!w)throw new Error("Le navigateur a bloqué l’ouverture de la vue PDF.");w.document.open();w.document.write(individualPrintHtml());w.document.close();}catch(e){alert(`Export PDF impossible : ${e?.message||e}`)}}
+// Les options sont portées par la campagne; une réponse peut être accessible
+// en lecture, sans pour autant avoir l'autorisation de téléchargement.
+// Attention : une réponse collaborative contenant plusieurs structures reste
+// indivisible. Seules les ACL Grist assurent le cloisonnement des données.
+export function respondentExportAllowed(campaign,response,format){
+  const field=format==="pdf"?"Export_repondant_PDF":format==="excel"?"Export_repondant_Excel":"";
+  if(!field||!campaign||!response||!isTrue(campaign[field]))return false;
+  const responseCampaign=String(codeOf(response.Campagne_Code)||"");
+  const sameCampaign=responseCampaign&&(responseCampaign===String(campaign.id)||responseCampaign===String(codeOf(campaign.Campagne_Code)));
+  if(!sameCampaign)return false;
+  if(isUniqueLinkCampaign(campaign))return Boolean(String(response.Jeton_reprise??"").trim());
+  const access=String(campaign.Jeton_acces??"").trim();
+  return Boolean(access&&access===String(response.Jeton_acces_ACL??"").trim());
+}
+function myExportAllowed(format){
+  if(state.previewMode)return false;
+  try{return respondentExportAllowed(selectedCampaign(),state.response,format)}catch{return false}
+}
+function assertMyExportAllowed(format){if(!myExportAllowed(format))throw new Error("Ce type d’export n’est pas autorisé pour cette réponse.");}
+function exportMyPdf(){try{assertMyExportAllowed("pdf");const w=window.open("","_blank");if(!w)throw new Error("Le navigateur a bloqué l’ouverture de la vue PDF.");w.document.open();w.document.write(individualPrintHtml());w.document.close();}catch(e){alert(`Export PDF impossible : ${e?.message||e}`)}}
 function individualWorkbook(){
   const m=individualExportModel(),main=[["Questionnaire",m.title],["Campagne",m.campaignTitle],["Réponse",m.responseCode],["Statut",m.status],["Création",exportDate(m.created)],["Dernière modification",exportDate(m.modified)],["Validation",exportDate(m.validated)],[],["Page","Section","Question","Réponse"]],fiches=[["Type","N°","Parent","Question","Réponse"]],matrices=[["Contexte","Matrice","Ligne","Colonne","Valeur"]];
   for(const page of m.vm.pages)for(const sec of page.sections)for(const q of sec.questions){if(isDisplayBlock(q)||isDataTableQuestion(q))continue;const qc=codeOf(q.Question_Code);if(matrixKind(q)){const mx=exportMatrixModel(q,state.answers);mx.body.forEach(r=>r.slice(1).forEach((v,i)=>{if(exportHasValue(v))matrices.push(["Principal",first(q,["Libelle","Libellé","Titre"],qc),r[0],mx.headers[i+1],v])}));}else if(exportHasValue(state.answers[qc]))main.push([first(page,["Titre","Libelle","Libellé","Nom"],""),first(sec,["Titre","Libelle","Libellé","Nom"],""),first(q,["Libelle","Libellé","Titre"],qc),exportAnswerLabel(q,state.answers[qc],state.answers)]);}
   const roots=m.vm.pages.flatMap(p=>p.repeatableTypes??[]);const walk=(type,parent="")=>{const list=(state.fiches[type.code]??[]).filter(f=>parent?String(f.parentElementId)===String(parent.elementId):!f.parentElementId);list.forEach((f,i)=>{const combined={...state.answers,...f.answers};for(const q of visibleFicheQuestions(type,state.definition,combined)){const qc=codeOf(q.Question_Code);if(matrixKind(q)){const mx=exportMatrixModel(q,f.answers);mx.body.forEach(r=>r.slice(1).forEach((v,j)=>{if(exportHasValue(v))matrices.push([`${type.labelSingular} ${i+1}`,first(q,["Libelle","Libellé","Titre"],qc),r[0],mx.headers[j+1],v])}));}else if(exportHasValue(f.answers?.[qc]))fiches.push([type.labelSingular,i+1,parent?codeOf(parent.elementId):"",first(q,["Libelle","Libellé","Titre"],qc),exportAnswerLabel(q,f.answers[qc],f.answers)]);}for(const child of type.children??[])walk(child,f);});};roots.forEach(t=>walk(t));return [{name:"REPONSE",rows:main},{name:"FICHES",rows:fiches},{name:"MATRICES",rows:matrices}];
 }
 function downloadExportBlob(blob,name){const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},1000);}
-function exportMyExcel(){
-  if(state.periodConfig?.enabled){
-    const selected=String(state.selectedPeriod||"");
-    if(!(state.periodConfig.selectable||[]).some(p=>String(p.Periode_Code)===selected)){
-      alert("Sélectionnez une période ouverte pour télécharger ses réponses.");return;
-    }
-    exportPeriodExcel(selected);return;
-  }
-  try{const m=individualExportModel(),safe=String(m.responseCode||"reponse").replace(/[^a-z0-9_-]+/gi,"_");downloadExportBlob(writeWorkbook(individualWorkbook()),`Mes_reponses_${safe}.xlsx`);}catch(e){alert(`Export Excel impossible : ${e?.message||e}`)}}
-// Exports du répondant, limités à ses propres éléments déjà chargés et regroupés par période.
-// Aucun changement de la période affichée ni écriture dans Grist pendant un export.
-function periodExportScopes(){
-  const pc=state.periodConfig;
-  const list=(pc?.periods||[]).map(p=>({code:String(p.Periode_Code),label:String(p.Libelle||p.Periode_Code)}));
-  const hasHistorical=Object.values(state.fiches||{}).some(arr=>arr.some(f=>!f.periodeCode)) ||
-    state.definition.responseElements.some(e=>String(e.Reponse_Code)===String(state.response?.id) && String(e.Type_element||"").toLowerCase()==="principal" && !String(e.Periode_Code||""));
-  if(hasHistorical)list.push({code:"__historique__",label:"Sans période (historique)"});
-  return list;
-}
-function withPeriodExportScope(code,build){
-  const originalAnswers=state.answers, originalFiches=state.fiches;
-  try{
-    const rows={REPONSES:state.definition.responses,ELEMENTS_REPONSE:state.definition.responseElements,VALEURS_REPONSE:state.definition.responseValues,SELECTIONS_REPONSE:state.definition.responseSelections};
-    const selected=code==="__historique__"?null:code;
-    const h=hydrateResponse(rows,state.definition,state.response.Reponse_Code,selected);
-    state.answers=h.principalAnswers||{};
-    state.fiches=Object.fromEntries(Object.entries(h.fiches||{}).map(([type,list])=>[type,list.filter(f=>selected===null?!f.periodeCode:String(f.periodeCode||"")===String(selected))]));
-    return build();
-  }finally{state.answers=originalAnswers;state.fiches=originalFiches;}
-}
-function periodExportLabel(code){return periodExportScopes().find(p=>p.code===code)?.label||code;}
-function safeExportPart(value){return String(value).normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/[^a-z0-9_-]+/gi,"_").slice(0,60);}
-function buildPeriodExcel(scope){
-  const grouped=scope.map(p=>({label:p.label,sheets:withPeriodExportScope(p.code,individualWorkbook)}));
-  const output=[{name:"PERIODES",rows:[["Période","Code"],...scope.map(p=>[p.label,p.code])]}];
-  for(let i=0;i<3;i++){
-    const name=["REPONSES","FICHES","MATRICES"][i],rows=[["Période",...(i===0?["Page","Section","Question","Réponse"]:i===1?["Type","N°","Parent","Question","Réponse"]:["Contexte","Matrice","Ligne","Colonne","Valeur"])]];
-    for(const p of grouped){const content=p.sheets[i]?.rows||[];
-      // Le premier onglet comporte des métadonnées puis un tableau (Page, Section, Question, Réponse).
-      const start=i===0?content.findIndex(r=>r[0]==="Page"&&r[1]==="Section")+1:1;
-      for(const r of content.slice(start)){if(r.length && r.some(v=>v!==""&&v!=null))rows.push([p.label,...r]);}
-    }
-    output.push({name,rows});
-  }
-  return output;
-}
-function exportPeriodExcel(code=null){
-  try{
-    if(!state.response)throw new Error("Aucune réponse à exporter.");
-    const scopes=code?periodExportScopes().filter(p=>p.code===code):periodExportScopes();
-    if(!scopes.length)throw new Error("Aucune période à exporter.");
-    if(code&&!scopes.length)throw new Error("Période introuvable.");
-    downloadExportBlob(writeWorkbook(buildPeriodExcel(scopes)),`Mes_reponses_${safeExportPart(code?periodExportLabel(code):"toutes_periodes")}.xlsx`);
-  }catch(e){alert(`Export Excel impossible : ${e?.message||e}`);}
-}
-function exportPeriodPdf(code=null){
-  try{
-    if(!state.response)throw new Error("Aucune réponse à exporter.");
-    const scopes=code?periodExportScopes().filter(p=>p.code===code):periodExportScopes();
-    if(!scopes.length)throw new Error("Aucune période à exporter.");
-    const parts=scopes.map(p=>{
-      const html=withPeriodExportScope(p.code,individualPrintHtml);
-      const contents=html.match(/<body>([\s\S]*?)<script>/)?.[1];
-      if(!contents)throw new Error("Impossible de générer la page PDF.");
-      return `<section style="break-before:page;page-break-before:always"><h2>Période : ${escapeHtml(p.label)}</h2>${contents}</section>`;
-    });
-    const template=withPeriodExportScope(scopes[0].code,individualPrintHtml);
-    const full=template.replace(/<body>[\s\S]*?<script>/,`<body>${parts.join("")}<script>`);
-    const w=window.open("","_blank");if(!w)throw new Error("Le navigateur a bloqué l’ouverture de la vue PDF.");
-    w.document.open();w.document.write(full);w.document.close();
-  }catch(e){alert(`Export PDF impossible : ${e?.message||e}`);}
-}
+function exportMyExcel(){try{assertMyExportAllowed("excel");const m=individualExportModel(),safe=String(m.responseCode||"reponse").replace(/[^a-z0-9_-]+/gi,"_");downloadExportBlob(writeWorkbook(individualWorkbook()),`Mes_reponses_${safe}.xlsx`);}catch(e){alert(`Export Excel impossible : ${e?.message||e}`)}}
 function respondentExportButtons(){
-  if(state.previewMode||!state.response)return "";
-  if(state.periodConfig?.enabled){
-    // L'export général appartient aux questionnaires classiques. Pour un questionnaire
-    // permanent, la barre supérieure concerne seulement la période ouverte choisie.
-    const selected=String(state.selectedPeriod||"");
-    const openPeriod=(state.periodConfig.selectable||[]).some(p=>String(p.Periode_Code)===selected);
-    if(!openPeriod)return ""; // Archives et absence de période : exports dédiés uniquement.
-    return `<button type="button" class="btn btn-small" data-export-my-pdf>Télécharger les réponses de la période en cours (PDF)</button><button type="button" class="btn btn-small" data-export-my-excel>Télécharger la période en cours (Excel)</button>`;
-  }
-  return `<button type="button" class="btn btn-small" data-export-my-pdf>Télécharger mes réponses en PDF</button><button type="button" class="btn btn-small" data-export-my-excel>Excel</button>`;
+  if(!state.response||state.previewMode)return "";
+  return `${myExportAllowed("pdf")?'<button type="button" class="btn btn-small" data-export-my-pdf>Télécharger ma réponse en PDF</button>':""}${myExportAllowed("excel")?'<button type="button" class="btn btn-small" data-export-my-excel>Télécharger ma réponse en Excel</button>':""}`;
 }
 
 export function responseCompleteness(definition,viewModel,answers={},fiches={},response=null) {
   if (String(response?.Statut ?? "").toLowerCase() === "validé") return {state:"validated",label:"Validé",ready:true};
-  const errors=validateWholeResponse(definition,viewModel,answers,fiches,validateQuestion,visibleFicheQuestions,ficheTypeVisible);
+  const errors=validateWholeResponse(definition,viewModel,answers,fiches,validateQuestion,visibleFicheQuestions);
   const incomplete=Object.keys(errors.principal).length>0 || Object.keys(errors.fiches).length>0;
   return incomplete
     ? {state:"incomplete",label:"Brouillon · À compléter",ready:false}
@@ -900,7 +549,7 @@ function finalValidationMessage(version={}){return String(version.Message_valida
 function showValidationFeedback(){
   document.querySelector("[data-validation-toast]")?.remove();
   const el=document.createElement("div");el.dataset.validationToast="1";el.setAttribute("role","status");
-  el.innerHTML=`✓ ${richTextHtml(finalValidationMessage(state.definition?.version))}`;
+  el.textContent=`✓ ${finalValidationMessage(state.definition?.version)}`;
   Object.assign(el.style,{position:"fixed",left:"50%",bottom:"28px",transform:"translateX(-50%)",zIndex:"9999",maxWidth:"min(680px,calc(100vw - 32px))",padding:"14px 18px",borderRadius:"10px",background:"#fff",border:"1px solid #b8c5b8",boxShadow:"0 6px 24px rgba(0,0,0,.18)",fontWeight:"600",textAlign:"center"});
   document.body.appendChild(el);setTimeout(()=>el.remove(),5000);
 }
@@ -910,26 +559,10 @@ function isDisplayBlock(q){return Boolean(displayBlockKind(q));}
 function indicatorQuestionCodes(q){try{const x=JSON.parse(q?.Indicateurs_Questions||"[]");return Array.isArray(x)?x.map(String):[]}catch{return []}}
 function indicatorConfig(q){try{const x=JSON.parse(q?.Indicateurs_Config||"{}");return x&&typeof x==="object"&&!Array.isArray(x)?x:{}}catch{return {}}}
 function indicatorLegacyStats(q){return String(q?.Indicateurs_Stats||"count,percent,sum,mean,min,max").split(",").map(x=>x.trim()).filter(Boolean)}
-function indicatorSourceConfig(q,token,kind){const c=indicatorConfig(q)[token];if(c&&Array.isArray(c.stats))return {stats:new Set(c.stats.map(String)),chart:String(c.chart||"none").toLowerCase(),display:String(c.display||"both").toLowerCase(),groupBy:String(c.groupBy||""),label:String(c.label||"").trim()};const legacy=new Set(indicatorLegacyStats(q));return {stats:kind==="f"?new Set(["total"]):legacy,chart:String(q?.Indicateurs_Graphique||"none").toLowerCase(),display:"both",groupBy:"",label:""}}
+function indicatorSourceConfig(q,token,kind){const c=indicatorConfig(q)[token];if(c&&Array.isArray(c.stats))return {stats:new Set(c.stats.map(String)),chart:String(c.chart||"none").toLowerCase(),display:String(c.display||"both").toLowerCase(),groupBy:String(c.groupBy||"")};const legacy=new Set(indicatorLegacyStats(q));return {stats:kind==="f"?new Set(["total"]):legacy,chart:String(q?.Indicateurs_Graphique||"none").toLowerCase(),display:"both",groupBy:""}}
 function indicatorResponses(){const all=(state.definition?.responses||[]).filter(r=>!isTrue(r.Supprime_logiquement));let campaign=null;try{campaign=selectedCampaign()}catch{}if(!campaign)return [];return all.filter(r=>{const raw=codeOf(r.Campagne_Code);return String(raw)===String(campaign.id)||String(raw)===String(codeOf(campaign.Campagne_Code))})}
 function indicatorHasCampaign(){try{return !!selectedCampaign()}catch{return false}}
-function indicatorHydratedResponses(periodOverride=null,respondentOnly=false){
-  const tables={REPONSES:state.definition?.responses||[],ELEMENTS_REPONSE:state.definition?.responseElements||[],VALEURS_REPONSE:state.definition?.responseValues||[],SELECTIONS_REPONSE:state.definition?.responseSelections||[]};
-  const selected=periodOverride===null?state.selectedPeriod:periodOverride;
-  const scope=periodOverride===null?principalPeriodScope():selected;
-  const out=[];
-  const responses=respondentOnly?indicatorResponses().filter(r=>String(codeOf(r.Reponse_Code))===String(codeOf(state.response?.Reponse_Code))):indicatorResponses();
-  for(const r of responses){
-    try{
-      const h=hydrateResponse(tables,state.definition,codeOf(r.Reponse_Code)||String(r.id),scope);
-      if(state.periodConfig?.enabled){
-        h.fiches=Object.fromEntries(Object.entries(h.fiches||{}).map(([key,list])=>[key,list.filter(f=>periodMatches(state.periodConfig,selected,f))]));
-      }
-      out.push(h);
-    }catch(e){console.warn("Indicateurs : réponse ignorée",e);}
-  }
-  return out;
-}
+function indicatorHydratedResponses(){const tables={REPONSES:state.definition?.responses||[],ELEMENTS_REPONSE:state.definition?.responseElements||[],VALEURS_REPONSE:state.definition?.responseValues||[],SELECTIONS_REPONSE:state.definition?.responseSelections||[]};const out=[];for(const r of indicatorResponses()){try{out.push(hydrateResponse(tables,state.definition,codeOf(r.Reponse_Code)||String(r.id)))}catch{}}return out}
 function questionChoiceLabels(q){
   const out=new Map(),def=state.definition||{},qc=String(codeOf(q?.Question_Code)||"");
   for(const c of def.choices||[]){
@@ -962,7 +595,7 @@ function indicatorBar(items,total,showPercent){const max=Math.max(1,...items.map
 function indicatorPie(items,total){if(!total)return "";let acc=0;const stops=items.map((x,i)=>{const a=acc,b=acc+100*x.n/total;acc=b;return `hsl(${(i*67)%360} 55% 62%) ${a}% ${b}%`}).join(",");return `<div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap"><div style="width:130px;height:130px;border-radius:50%;background:conic-gradient(${stops})"></div><div>${items.map(x=>`<div>${escapeHtml(x.label)} — <strong>${x.n}</strong> (${(100*x.n/total).toFixed(1)} %)</div>`).join("")}</div></div>`}
 function indicatorKpis(parts){return `<div style="display:flex;gap:10px;flex-wrap:wrap">${parts.map(([l,v])=>`<div style="padding:10px 14px;border:1px solid #d9dee5;border-radius:8px"><small>${escapeHtml(l)}</small><div style="font-size:1.25rem;font-weight:700">${typeof v==="number"&&!Number.isInteger(v)?v.toLocaleString(undefined,{maximumFractionDigits:2}):escapeHtml(String(v))}</div></div>`).join("")}</div>`}
 function indicatorNumericBlock(vals,stats,title,chart="none",display="both"){const nums=vals.map(Number).filter(Number.isFinite).sort((a,b)=>a-b),parts=[];if(stats.has("count"))parts.push(["Valeurs renseignées",nums.length]);if(nums.length){if(stats.has("sum"))parts.push(["Somme",sumNumbers(nums)]);if(stats.has("mean"))parts.push(["Moyenne",sumNumbers(nums)/nums.length]);if(stats.has("median")){const m=Math.floor(nums.length/2);parts.push(["Médiane",nums.length%2?nums[m]:(nums[m-1]+nums[m])/2])}if(stats.has("min"))parts.push(["Minimum",nums[0]]);if(stats.has("max"))parts.push(["Maximum",nums[nums.length-1]])}const graph=display!=="table"&&chart==="bar"?indicatorBar(parts.map(([label,value])=>({label,n:Number(value)||0})),1,false):"",table=display!=="chart"?indicatorKpis(parts):"";return `<div class="indicator-card"><h4>${escapeHtml(title)}</h4>${graph}${table}</div>`}
-function indicatorCategoricalBlock(src,vals,stats,chart,title,display="both"){const labels=questionChoiceLabels(src),counts=new Map();for(const v of vals){const arr=Array.isArray(v)?v:[v];for(const z of arr){const k=String(codeOf(z)||z);counts.set(k,(counts.get(k)||0)+1)}}const items=[...counts].map(([k,n])=>({label:labels.get(k)||k,n})).sort((a,b)=>b.n-a.n),total=vals.length,showPercent=stats.has("percent"),showChart=display!=="table",showTable=display!=="chart";let graph="";if(showChart&&chart==="pie")graph=indicatorPie(items,total);else if(showChart&&chart==="bar")graph=indicatorBar(items,total,showPercent);const table=showTable&&(stats.has("count")||showPercent)?`<div>${items.map(x=>`<div class="comparison-modality-row" data-comparison-modality="${escapeHtml(x.label)}">${escapeHtml(x.label)}${stats.has("count")?` : <strong>${x.n}</strong>`:""}${showPercent&&total?` (${(100*x.n/total).toFixed(1)} %)` : ""}</div>`).join("")}</div>`:"";return `<div class="indicator-card"><h4>${escapeHtml(title)}</h4>${graph}${table}</div>`}
+function indicatorCategoricalBlock(src,vals,stats,chart,title,display="both"){const labels=questionChoiceLabels(src),counts=new Map();for(const v of vals){const arr=Array.isArray(v)?v:[v];for(const z of arr){const k=String(codeOf(z)||z);counts.set(k,(counts.get(k)||0)+1)}}const items=[...counts].map(([k,n])=>({label:labels.get(k)||k,n})).sort((a,b)=>b.n-a.n),total=vals.length,showPercent=stats.has("percent"),showChart=display!=="table",showTable=display!=="chart";let graph="";if(showChart&&chart==="pie")graph=indicatorPie(items,total);else if(showChart&&chart==="bar")graph=indicatorBar(items,total,showPercent);const table=showTable&&(stats.has("count")||showPercent)?`<div>${items.map(x=>`<div>${escapeHtml(x.label)}${stats.has("count")?` : <strong>${x.n}</strong>`:""}${showPercent&&total?` (${(100*x.n/total).toFixed(1)} %)` : ""}</div>`).join("")}</div>`:"";return `<div class="indicator-card"><h4>${escapeHtml(title)}</h4>${graph}${table}</div>`}
 function indicatorFicheType(code){return (state.definition?.ficheTypes||[]).find(ft=>String(codeOf(ft.TypeFiche_Code))===String(code))}
 function indicatorFicheQuestion(code,typeCode){return (state.definition?.questions||[]).find(x=>String(codeOf(x.Question_Code))===String(code)&&String(resolveRefCode(x.TypeFiche_Code,state.definition?.ficheTypes||[],"TypeFiche_Code"))===String(typeCode))}
 function indicatorFicheParentTypeCode(typeCode){const ft=indicatorFicheType(typeCode);return ft?String(resolveRefCode(ft.Parent_Code,state.definition?.ficheTypes||[],"TypeFiche_Code")||""):""}
@@ -971,366 +604,11 @@ function indicatorFicheGroupSpec(raw,targetTypeCode){const v=String(raw||"");if(
 function indicatorFicheCountGroupData(h,targetTypeCode,spec){const targetRows=h.fiches?.[targetTypeCode]||[];if(!spec)return[];if(spec.kind==="main")return [[h.principalAnswers?.[spec.questionCode],targetRows.length]];if(spec.kind==="same"){const counts=new Map,groupQ=indicatorFicheQuestion(spec.questionCode,targetTypeCode);for(const f of targetRows){const raw=groupQ?indicatorEffectiveFicheAnswer(h,f,groupQ,spec.questionCode):f.answers?.[spec.questionCode];for(const g of (Array.isArray(raw)?raw:[raw]))if(g!==undefined&&g!==null&&g!=="")counts.set(String(g),(counts.get(String(g))||0)+1)}return [...counts].map(([g,n])=>[g,n])}const counts=new Map;for(const parent of targetRows){const values=new Set;for(const child of (h.fiches?.[spec.typeCode]||[])){let pid=String(child.parentElementId??""),belongs=false;while(pid){if(pid===String(parent.elementId??"")){belongs=true;break}let owner=null;for(const rows of Object.values(h.fiches||{})){owner=(rows||[]).find(x=>String(x.elementId??"")===pid);if(owner)break}pid=String(owner?.parentElementId??"")}if(!belongs)continue;const groupQ=indicatorFicheQuestion(spec.questionCode,spec.typeCode),raw=groupQ?indicatorEffectiveFicheAnswer(h,child,groupQ,spec.questionCode):child.answers?.[spec.questionCode];for(const g of (Array.isArray(raw)?raw:[raw]))if(g!==undefined&&g!==null&&g!=="")values.add(String(g))}if(!values.size){const groupQ=indicatorFicheQuestion(spec.questionCode,spec.typeCode),fallback=groupQ&&indicatorQuestionUsesStructures(groupQ)?indicatorParticipantStructure(h):"";if(fallback)values.add(String(fallback))}for(const g of values)counts.set(g,(counts.get(g)||0)+1)}return [...counts].map(([g,n])=>[g,n])}
 function indicatorGroupLabel(q,value){const labels=questionChoiceLabels(q);const k=String(codeOf(value)||value||"");return labels.get(k)||k||"(Non renseigné)"}
 function indicatorCrossRows(src,groupSrc,pairs,stats){const groups=new Map();for(const [g,v] of pairs){if(g===undefined||g===null||g===""||v===undefined||v===null||v==="")continue;const values=Array.isArray(g)?g:[g];for(const gv of values){const key=indicatorGroupLabel(groupSrc,gv);if(!groups.has(key))groups.set(key,[]);groups.get(key).push(v)}}const rows=[];for(const [label,vals] of groups){if(indicatorNumeric(src)){const nums=vals.map(Number).filter(Number.isFinite).sort((a,b)=>a-b),r={label};if(stats.has("count"))r.count=nums.length;if(nums.length){if(stats.has("sum"))r.sum=sumNumbers(nums);if(stats.has("mean"))r.mean=sumNumbers(nums)/nums.length;if(stats.has("median")){const m=Math.floor(nums.length/2);r.median=nums.length%2?nums[m]:(nums[m-1]+nums[m])/2}if(stats.has("min"))r.min=nums[0];if(stats.has("max"))r.max=nums[nums.length-1]}rows.push(r)}else{const flat=vals.flatMap(v=>Array.isArray(v)?v:[v]);rows.push({label,count:flat.length})}}return rows.sort((a,b)=>String(a.label).localeCompare(String(b.label),"fr"))}
-function indicatorFicheCountCrossBlock(ft,groupSrc,pairs,stats,title,columnLabel=""){const groups=new Map();for(const [g,n] of pairs){if(g===undefined||g===null||g==="")continue;for(const gv of (Array.isArray(g)?g:[g])){const label=indicatorGroupLabel(groupSrc,gv);if(!groups.has(label))groups.set(label,[]);groups.get(label).push(Number(n)||0)}}const rows=[...groups].map(([label,counts])=>{const total=sumNumbers(counts),r={label,total};if(stats.has("withAny"))r.withAny=counts.filter(n=>n>0).length;if(stats.has("mean"))r.mean=counts.length?total/counts.length:0;if(stats.has("min"))r.min=counts.length?Math.min(...counts):0;if(stats.has("max"))r.max=counts.length?Math.max(...counts):0;return r}).sort((a,b)=>String(a.label).localeCompare(String(b.label),"fr"));if(!rows.length)return `<div class="indicator-card"><h4>${escapeHtml(title)}</h4><div class="help">Aucune donnée ventilée disponible.</div></div>`;const cols=[["total",columnLabel||(resolveRefCode(ft.Parent_Code,state.definition?.ficheTypes||[],"TypeFiche_Code")?"Nombre de sous-fiches":"Nombre de fiches")],["withAny","Répondants avec au moins une fiche"],["mean","Moyenne par répondant"],["min","Minimum par répondant"],["max","Maximum par répondant"]].filter(([k])=>k==="total"?stats.has("total"):stats.has(k));const totals={total:sumNumbers(rows.map(r=>r.total||0)),withAny:sumNumbers(rows.map(r=>r.withAny||0))};const allCounts=pairs.map(([,n])=>Number(n)||0);totals.mean=allCounts.length?sumNumbers(allCounts)/allCounts.length:0;totals.min=allCounts.length?Math.min(...allCounts):0;totals.max=allCounts.length?Math.max(...allCounts):0;const fmt=v=>typeof v==="number"&&!Number.isInteger(v)?v.toLocaleString(undefined,{maximumFractionDigits:2}):escapeHtml(String(v??""));return `<div class="indicator-card"><h4>${escapeHtml(title)} — par ${escapeHtml(first(groupSrc,["Libelle","Libellé","Titre"],codeOf(groupSrc.Question_Code)))}</h4><div style="overflow:auto"><table style="width:100%;border-collapse:collapse"><thead><tr><th style="text-align:left;padding:6px">${escapeHtml(first(groupSrc,["Libelle","Libellé","Titre"],"Groupe"))}</th>${cols.map(([,l])=>`<th style="text-align:right;padding:6px">${escapeHtml(l)}</th>`).join("")}</tr></thead><tbody>${rows.map(r=>`<tr><td style="padding:6px;border-top:1px solid #e5e7eb">${escapeHtml(r.label)}</td>${cols.map(([k])=>`<td style="text-align:right;padding:6px;border-top:1px solid #e5e7eb">${fmt(r[k])}</td>`).join("")}</tr>`).join("")}<tr style="font-weight:700"><td style="padding:6px;border-top:2px solid #cbd5e1">Total</td>${cols.map(([k])=>`<td style="text-align:right;padding:6px;border-top:2px solid #cbd5e1">${fmt(totals[k])}</td>`).join("")}</tr></tbody></table></div></div>`}
-function indicatorCrossBlock(src,groupSrc,pairs,stats,chart,title,display="both"){const rows=indicatorCrossRows(src,groupSrc,pairs,stats);if(!rows.length)return `<div class="indicator-card"><h4>${escapeHtml(title)}</h4><div class="help">Aucune donnée croisée disponible.</div></div>`;if(!indicatorNumeric(src)){const total=rows.reduce((a,r)=>a+(r.count||0),0),items=rows.map(r=>({label:r.label,n:r.count||0}));const graph=display!=="table"?(chart==="pie"?indicatorPie(items,total):chart==="bar"?indicatorBar(items,total,stats.has("percent")):""):"",table=display!=="chart"?`<div>${items.map(x=>`<div class="comparison-modality-row" data-comparison-modality="${escapeHtml(x.label)}">${escapeHtml(x.label)}${stats.has("count")?` : <strong>${x.n}</strong>`:""}${stats.has("percent")&&total?` (${(100*x.n/total).toFixed(1)} %)` : ""}</div>`).join("")}<div class="comparison-total-row" data-comparison-total="Effectif" style="font-weight:700;border-top:2px solid #cbd5e1;margin-top:6px;padding-top:6px">Total${stats.has("count")?` : <strong>${total}</strong>`:""}${stats.has("percent")&&total?` (100.0 %)` : ""}</div></div>`:"";return `<div class="indicator-card"><h4>${escapeHtml(title)} — par ${escapeHtml(first(groupSrc,["Libelle","Libellé","Titre"],codeOf(groupSrc.Question_Code)))}</h4>${graph}${table}</div>`}const cols=[["count","Valeurs renseignées"],["sum","Somme"],["mean","Moyenne"],["median","Médiane"],["min","Minimum"],["max","Maximum"]].filter(([k])=>stats.has(k));const metric=cols.find(([k])=>k!=="count")?.[0]||cols[0]?.[0];const graph=display!=="table"&&chart==="bar"&&metric?indicatorBar(rows.filter(r=>Number.isFinite(r[metric])).map(r=>({label:r.label,n:r[metric]})),1,false):"";if(display==="chart")return `<div class="indicator-card"><h4>${escapeHtml(title)} — par ${escapeHtml(first(groupSrc,["Libelle","Libellé","Titre"],codeOf(groupSrc.Question_Code)))}</h4>${graph}</div>`;return `<div class="indicator-card"><h4>${escapeHtml(title)} — par ${escapeHtml(first(groupSrc,["Libelle","Libellé","Titre"],codeOf(groupSrc.Question_Code)))}</h4>${graph}<div style="overflow:auto"><table style="width:100%;border-collapse:collapse"><thead><tr><th style="text-align:left;padding:6px">${escapeHtml(first(groupSrc,["Libelle","Libellé","Titre"],"Groupe"))}</th>${cols.map(([,l])=>`<th style="text-align:right;padding:6px">${escapeHtml(l)}</th>`).join("")}</tr></thead><tbody>${rows.map(r=>`<tr><td style="padding:6px;border-top:1px solid #e5e7eb">${escapeHtml(r.label)}</td>${cols.map(([k])=>`<td style="text-align:right;padding:6px;border-top:1px solid #e5e7eb">${r[k]===undefined?"":(typeof r[k]==="number"&&!Number.isInteger(r[k])?r[k].toLocaleString(undefined,{maximumFractionDigits:2}):escapeHtml(String(r[k])))}</td>`).join("")}</tr>`).join("")}<tr style="font-weight:700"><td style="padding:6px;border-top:2px solid #cbd5e1">Total</td>${cols.map(([k])=>{const all=pairs.map(([,v])=>v),nums=all.map(Number).filter(Number.isFinite).sort((a,b)=>a-b);let v="";if(k==="count")v=nums.length;else if(k==="sum")v=sumNumbers(nums);else if(k==="mean")v=nums.length?sumNumbers(nums)/nums.length:"";else if(k==="median"&&nums.length){const m=Math.floor(nums.length/2);v=nums.length%2?nums[m]:(nums[m-1]+nums[m])/2}else if(k==="min"&&nums.length)v=nums[0];else if(k==="max"&&nums.length)v=nums[nums.length-1];return `<td style="text-align:right;padding:6px;border-top:2px solid #cbd5e1">${typeof v==="number"&&!Number.isInteger(v)?v.toLocaleString(undefined,{maximumFractionDigits:2}):escapeHtml(String(v))}</td>`}).join("")}</tr></tbody></table></div></div>`}
+function indicatorFicheCountCrossBlock(ft,groupSrc,pairs,stats,title){const groups=new Map();for(const [g,n] of pairs){if(g===undefined||g===null||g==="")continue;for(const gv of (Array.isArray(g)?g:[g])){const label=indicatorGroupLabel(groupSrc,gv);if(!groups.has(label))groups.set(label,[]);groups.get(label).push(Number(n)||0)}}const rows=[...groups].map(([label,counts])=>{const total=sumNumbers(counts),r={label,total};if(stats.has("withAny"))r.withAny=counts.filter(n=>n>0).length;if(stats.has("mean"))r.mean=counts.length?total/counts.length:0;if(stats.has("min"))r.min=counts.length?Math.min(...counts):0;if(stats.has("max"))r.max=counts.length?Math.max(...counts):0;return r}).sort((a,b)=>String(a.label).localeCompare(String(b.label),"fr"));if(!rows.length)return `<div class="indicator-card"><h4>${escapeHtml(title)}</h4><div class="help">Aucune donnée ventilée disponible.</div></div>`;const cols=[["total",resolveRefCode(ft.Parent_Code,state.definition?.ficheTypes||[],"TypeFiche_Code")?"Nombre de sous-fiches":"Nombre de fiches"],["withAny","Répondants avec au moins une fiche"],["mean","Moyenne par répondant"],["min","Minimum par répondant"],["max","Maximum par répondant"]].filter(([k])=>k==="total"?stats.has("total"):stats.has(k));const totals={total:sumNumbers(rows.map(r=>r.total||0)),withAny:sumNumbers(rows.map(r=>r.withAny||0))};const allCounts=pairs.map(([,n])=>Number(n)||0);totals.mean=allCounts.length?sumNumbers(allCounts)/allCounts.length:0;totals.min=allCounts.length?Math.min(...allCounts):0;totals.max=allCounts.length?Math.max(...allCounts):0;const fmt=v=>typeof v==="number"&&!Number.isInteger(v)?v.toLocaleString(undefined,{maximumFractionDigits:2}):escapeHtml(String(v??""));return `<div class="indicator-card"><h4>${escapeHtml(title)} — par ${escapeHtml(first(groupSrc,["Libelle","Libellé","Titre"],codeOf(groupSrc.Question_Code)))}</h4><div style="overflow:auto"><table style="width:100%;border-collapse:collapse"><thead><tr><th style="text-align:left;padding:6px">${escapeHtml(first(groupSrc,["Libelle","Libellé","Titre"],"Groupe"))}</th>${cols.map(([,l])=>`<th style="text-align:right;padding:6px">${escapeHtml(l)}</th>`).join("")}</tr></thead><tbody>${rows.map(r=>`<tr><td style="padding:6px;border-top:1px solid #e5e7eb">${escapeHtml(r.label)}</td>${cols.map(([k])=>`<td style="text-align:right;padding:6px;border-top:1px solid #e5e7eb">${fmt(r[k])}</td>`).join("")}</tr>`).join("")}<tr style="font-weight:700"><td style="padding:6px;border-top:2px solid #cbd5e1">Total</td>${cols.map(([k])=>`<td style="text-align:right;padding:6px;border-top:2px solid #cbd5e1">${fmt(totals[k])}</td>`).join("")}</tr></tbody></table></div></div>`}
+function indicatorCrossBlock(src,groupSrc,pairs,stats,chart,title,display="both"){const rows=indicatorCrossRows(src,groupSrc,pairs,stats);if(!rows.length)return `<div class="indicator-card"><h4>${escapeHtml(title)}</h4><div class="help">Aucune donnée croisée disponible.</div></div>`;if(!indicatorNumeric(src)){const total=rows.reduce((a,r)=>a+(r.count||0),0),items=rows.map(r=>({label:r.label,n:r.count||0}));const graph=display!=="table"?(chart==="pie"?indicatorPie(items,total):chart==="bar"?indicatorBar(items,total,stats.has("percent")):""):"",table=display!=="chart"?`<div>${items.map(x=>`<div>${escapeHtml(x.label)}${stats.has("count")?` : <strong>${x.n}</strong>`:""}${stats.has("percent")&&total?` (${(100*x.n/total).toFixed(1)} %)` : ""}</div>`).join("")}<div style="font-weight:700;border-top:2px solid #cbd5e1;margin-top:6px;padding-top:6px">Total${stats.has("count")?` : <strong>${total}</strong>`:""}${stats.has("percent")&&total?` (100.0 %)` : ""}</div></div>`:"";return `<div class="indicator-card"><h4>${escapeHtml(title)} — par ${escapeHtml(first(groupSrc,["Libelle","Libellé","Titre"],codeOf(groupSrc.Question_Code)))}</h4>${graph}${table}</div>`}const cols=[["count","Valeurs renseignées"],["sum","Somme"],["mean","Moyenne"],["median","Médiane"],["min","Minimum"],["max","Maximum"]].filter(([k])=>stats.has(k));const metric=cols.find(([k])=>k!=="count")?.[0]||cols[0]?.[0];const graph=display!=="table"&&chart==="bar"&&metric?indicatorBar(rows.filter(r=>Number.isFinite(r[metric])).map(r=>({label:r.label,n:r[metric]})),1,false):"";if(display==="chart")return `<div class="indicator-card"><h4>${escapeHtml(title)} — par ${escapeHtml(first(groupSrc,["Libelle","Libellé","Titre"],codeOf(groupSrc.Question_Code)))}</h4>${graph}</div>`;return `<div class="indicator-card"><h4>${escapeHtml(title)} — par ${escapeHtml(first(groupSrc,["Libelle","Libellé","Titre"],codeOf(groupSrc.Question_Code)))}</h4>${graph}<div style="overflow:auto"><table style="width:100%;border-collapse:collapse"><thead><tr><th style="text-align:left;padding:6px">${escapeHtml(first(groupSrc,["Libelle","Libellé","Titre"],"Groupe"))}</th>${cols.map(([,l])=>`<th style="text-align:right;padding:6px">${escapeHtml(l)}</th>`).join("")}</tr></thead><tbody>${rows.map(r=>`<tr><td style="padding:6px;border-top:1px solid #e5e7eb">${escapeHtml(r.label)}</td>${cols.map(([k])=>`<td style="text-align:right;padding:6px;border-top:1px solid #e5e7eb">${r[k]===undefined?"":(typeof r[k]==="number"&&!Number.isInteger(r[k])?r[k].toLocaleString(undefined,{maximumFractionDigits:2}):escapeHtml(String(r[k])))}</td>`).join("")}</tr>`).join("")}<tr style="font-weight:700"><td style="padding:6px;border-top:2px solid #cbd5e1">Total</td>${cols.map(([k])=>{const all=pairs.map(([,v])=>v),nums=all.map(Number).filter(Number.isFinite).sort((a,b)=>a-b);let v="";if(k==="count")v=nums.length;else if(k==="sum")v=sumNumbers(nums);else if(k==="mean")v=nums.length?sumNumbers(nums)/nums.length:"";else if(k==="median"&&nums.length){const m=Math.floor(nums.length/2);v=nums.length%2?nums[m]:(nums[m-1]+nums[m])/2}else if(k==="min"&&nums.length)v=nums[0];else if(k==="max"&&nums.length)v=nums[nums.length-1];return `<td style="text-align:right;padding:6px;border-top:2px solid #cbd5e1">${typeof v==="number"&&!Number.isInteger(v)?v.toLocaleString(undefined,{maximumFractionDigits:2}):escapeHtml(String(v))}</td>`}).join("")}</tr></tbody></table></div></div>`}
 
-function indicatorCompositeBlock(q,id,hydrated){const group=indicatorConfig(q).__composites?.[id];if(!group||!Array.isArray(group.members))return "";const rows=[];let grand=0,any=false;for(const token of group.members){const isFiche=token.startsWith("fq:"),parts=token.split(":"),fc=isFiche?parts[1]:"",qc=isFiche?parts[2]:parts[1],questions=state.definition?.questions||[],src=questions.find(x=>String(codeOf(x.Question_Code))===String(qc));if(!src)continue;const ft=isFiche?indicatorFicheType(fc):null;let total=0,count=0;for(const h of hydrated){const values=isFiche?(h.fiches?.[fc]||[]).map(f=>indicatorEffectiveFicheAnswer(h,f,src,qc)):[h.principalAnswers?.[qc]];for(const value of values){if(value===null||value===undefined||String(value).trim()==="")continue;const n=Number(String(value).replace(/\s/g,"").replace(",","."));if(Number.isFinite(n)){total+=n;count++}}}if(count){grand+=total;any=true}const labelText=String(group.labels?.[token]||"").trim()||(ft?`${first(ft,["Libelle_singulier","Libellé_singulier","Libelle","Nom"],fc)} — `:"")+first(src,["Libelle","Libellé","Titre"],qc);rows.push(`<tr><td style="padding:7px;border-bottom:1px solid #e5e7eb">${escapeHtml(labelText)}</td><td style="padding:7px;text-align:right;border-bottom:1px solid #e5e7eb">${count?escapeHtml(total.toLocaleString("fr-FR",{maximumFractionDigits:2})):"—"}</td></tr>`)}const sum=group.sum?`<tr><th style="padding:9px;text-align:left">Total</th><th style="padding:9px;text-align:right">${any?escapeHtml(grand.toLocaleString("fr-FR",{maximumFractionDigits:2})):"—"}</th></tr>`:"";return `<div class="indicator-card"><h4>${escapeHtml(group.title||"Indicateur regroupé")}</h4><table style="width:100%;border-collapse:collapse"><thead><tr><th style="text-align:left">Montant / variable</th><th style="text-align:right">Somme</th></tr></thead><tbody>${rows.join("")}${sum}</tbody></table></div>`}
-function renderIndicators(q,periodOverride=null,respondentOnly=false){const tokens=indicatorQuestionCodes(q),hydrated=indicatorHydratedResponses(periodOverride,respondentOnly),title=first(q,["Libelle","Libellé","Titre"],"Indicateurs"),blocks=[];if(!indicatorHasCampaign())return `<section class="content-indicators" id="indicator-${escapeHtml(codeOf(q.Question_Code))}" data-display-block="${escapeHtml(codeOf(q.Question_Code))}"><h3 style="${escapeHtml(labelStyle(q))}">📊 ${escapeHtml(title)}</h3><div class="help">Aucune campagne n’est identifiable dans cet aperçu. Les indicateurs ne mélangent pas automatiquement les données de plusieurs campagnes. Ouvrez un lien de campagne pour afficher ses résultats.</div></section>`;for(const raw of tokens){if(raw.startsWith("g:")){const html=indicatorCompositeBlock(q,raw.slice(2),hydrated);if(html)blocks.push(html);continue}let kind="q",typeCode="",qc=raw;if(raw.startsWith("f:")){kind="f";typeCode=raw.slice(2)}else if(raw.startsWith("fq:")){kind="fq";const rest=raw.slice(3),i=rest.indexOf(":");if(i<0)continue;typeCode=rest.slice(0,i);qc=rest.slice(i+1)}else if(raw.startsWith("q:"))qc=raw.slice(2);const cfg=indicatorSourceConfig(q,raw,kind);if(kind==="f"){const ft=indicatorFicheType(typeCode);if(!ft)continue;const counts=hydrated.map(h=>(h.fiches?.[typeCode]||[]).length),total=sumNumbers(counts),withAny=counts.filter(n=>n>0).length,parts=[];if(cfg.stats.has("total"))parts.push([cfg.label||(resolveRefCode(ft.Parent_Code,state.definition?.ficheTypes||[],"TypeFiche_Code")?"Nombre total de sous-fiches":"Nombre total de fiches"),total]);if(cfg.stats.has("withAny"))parts.push(["Répondants avec au moins une fiche",withAny]);if(counts.length&&cfg.stats.has("mean"))parts.push(["Nombre moyen de fiches par répondant",total/counts.length]);if(counts.length&&cfg.stats.has("min"))parts.push(["Nombre minimum de fiches par répondant",Math.min(...counts)]);if(counts.length&&cfg.stats.has("max"))parts.push(["Nombre maximum de fiches par répondant",Math.max(...counts)]);const ficheTitle=cfg.label||first(ft,["Libelle_pluriel","Libellé_pluriel","Libelle_singulier","Libellé_singulier","Libelle","Nom"],typeCode);if(cfg.groupBy){const spec=indicatorFicheGroupSpec(cfg.groupBy,typeCode),groupSrc=spec?.kind==="main"?(state.definition?.questions||[]).find(x=>String(codeOf(x.Question_Code))===String(spec.questionCode)&&!resolveRefCode(x.TypeFiche_Code,state.definition?.ficheTypes||[],"TypeFiche_Code")):spec?indicatorFicheQuestion(spec.questionCode,spec.typeCode):null;if(groupSrc){const pairs=hydrated.flatMap(h=>indicatorFicheCountGroupData(h,typeCode,spec));blocks.push(indicatorFicheCountCrossBlock(ft,groupSrc,pairs,cfg.stats,ficheTitle,cfg.label));continue}}blocks.push(`<div class="indicator-card"><h4>${escapeHtml(ficheTitle)}</h4>${indicatorKpis(parts)}</div>`);continue}let src,vals,pairs=[];if(kind==="fq"){src=indicatorFicheQuestion(qc,typeCode);if(!src)continue;const rows=hydrated.flatMap(h=>(h.fiches?.[typeCode]||[]).map(f=>({h,f})));vals=rows.map(({h,f})=>indicatorEffectiveFicheAnswer(h,f,src,qc)).filter(v=>v!==undefined&&v!==null&&v!==""&&!(Array.isArray(v)&&!v.length));if(cfg.groupBy){const groupSrc=indicatorFicheQuestion(cfg.groupBy,typeCode);pairs=rows.map(({h,f})=>[groupSrc?indicatorEffectiveFicheAnswer(h,f,groupSrc,cfg.groupBy):f.answers?.[cfg.groupBy],indicatorEffectiveFicheAnswer(h,f,src,qc)])}}else{src=(state.definition?.questions||[]).find(x=>String(codeOf(x.Question_Code))===String(qc)&&!resolveRefCode(x.TypeFiche_Code,state.definition?.ficheTypes||[],"TypeFiche_Code"));if(!src)continue;vals=hydrated.map(h=>h.principalAnswers?.[qc]).filter(v=>v!==undefined&&v!==null&&v!==""&&!(Array.isArray(v)&&!v.length));if(cfg.groupBy)pairs=hydrated.map(h=>[h.principalAnswers?.[cfg.groupBy],h.principalAnswers?.[qc]])}const ft=kind==="fq"?indicatorFicheType(typeCode):null,labelText=cfg.label||`${kind==="fq"&&ft?`${first(ft,["Libelle_singulier","Libellé_singulier","Libelle","Nom"],typeCode)} — `:""}${first(src,["Libelle","Libellé","Titre"],qc)}`;if(cfg.groupBy){const groupSrc=kind==="fq"?indicatorFicheQuestion(cfg.groupBy,typeCode):(state.definition?.questions||[]).find(x=>String(codeOf(x.Question_Code))===String(cfg.groupBy)&&!resolveRefCode(x.TypeFiche_Code,state.definition?.ficheTypes||[],"TypeFiche_Code"));if(groupSrc){blocks.push(indicatorCrossBlock(src,groupSrc,pairs,cfg.stats,cfg.chart,labelText,cfg.display));continue}}blocks.push(indicatorNumeric(src)?indicatorNumericBlock(vals,cfg.stats,labelText,cfg.chart,cfg.display):indicatorCategoricalBlock(src,vals,cfg.stats,cfg.chart,labelText,cfg.display))}return `<section class="content-indicators" id="indicator-${escapeHtml(codeOf(q.Question_Code))}" data-display-block="${escapeHtml(codeOf(q.Question_Code))}"><h3 style="${escapeHtml(labelStyle(q))}">📊 ${escapeHtml(title)}</h3><div style="display:grid;gap:14px">${blocks.join("")||'<div class="help">Aucune donnée disponible pour les indicateurs sélectionnés dans cette campagne.</div>'}</div></section>`}
+function renderIndicators(q){const tokens=indicatorQuestionCodes(q),hydrated=indicatorHydratedResponses(),title=first(q,["Libelle","Libellé","Titre"],"Indicateurs"),blocks=[];if(!indicatorHasCampaign())return `<section class="content-indicators" id="indicator-${escapeHtml(codeOf(q.Question_Code))}" data-display-block="${escapeHtml(codeOf(q.Question_Code))}"><h3 style="${escapeHtml(labelStyle(q))}">📊 ${escapeHtml(title)}</h3><div class="help">Aucune campagne n’est identifiable dans cet aperçu. Les indicateurs ne mélangent pas automatiquement les données de plusieurs campagnes. Ouvrez un lien de campagne pour afficher ses résultats.</div></section>`;for(const raw of tokens){let kind="q",typeCode="",qc=raw;if(raw.startsWith("f:")){kind="f";typeCode=raw.slice(2)}else if(raw.startsWith("fq:")){kind="fq";const rest=raw.slice(3),i=rest.indexOf(":");if(i<0)continue;typeCode=rest.slice(0,i);qc=rest.slice(i+1)}else if(raw.startsWith("q:"))qc=raw.slice(2);const cfg=indicatorSourceConfig(q,raw,kind);if(kind==="f"){const ft=indicatorFicheType(typeCode);if(!ft)continue;const counts=hydrated.map(h=>(h.fiches?.[typeCode]||[]).length),total=sumNumbers(counts),withAny=counts.filter(n=>n>0).length,parts=[];if(cfg.stats.has("total"))parts.push([resolveRefCode(ft.Parent_Code,state.definition?.ficheTypes||[],"TypeFiche_Code")?"Nombre total de sous-fiches":"Nombre total de fiches",total]);if(cfg.stats.has("withAny"))parts.push(["Répondants avec au moins une fiche",withAny]);if(counts.length&&cfg.stats.has("mean"))parts.push(["Nombre moyen de fiches par répondant",total/counts.length]);if(counts.length&&cfg.stats.has("min"))parts.push(["Nombre minimum de fiches par répondant",Math.min(...counts)]);if(counts.length&&cfg.stats.has("max"))parts.push(["Nombre maximum de fiches par répondant",Math.max(...counts)]);const ficheTitle=first(ft,["Libelle_pluriel","Libellé_pluriel","Libelle_singulier","Libellé_singulier","Libelle","Nom"],typeCode);if(cfg.groupBy){const spec=indicatorFicheGroupSpec(cfg.groupBy,typeCode),groupSrc=spec?.kind==="main"?(state.definition?.questions||[]).find(x=>String(codeOf(x.Question_Code))===String(spec.questionCode)&&!resolveRefCode(x.TypeFiche_Code,state.definition?.ficheTypes||[],"TypeFiche_Code")):spec?indicatorFicheQuestion(spec.questionCode,spec.typeCode):null;if(groupSrc){const pairs=hydrated.flatMap(h=>indicatorFicheCountGroupData(h,typeCode,spec));blocks.push(indicatorFicheCountCrossBlock(ft,groupSrc,pairs,cfg.stats,ficheTitle));continue}}blocks.push(`<div class="indicator-card"><h4>${escapeHtml(ficheTitle)}</h4>${indicatorKpis(parts)}</div>`);continue}let src,vals,pairs=[];if(kind==="fq"){src=indicatorFicheQuestion(qc,typeCode);if(!src)continue;const rows=hydrated.flatMap(h=>(h.fiches?.[typeCode]||[]).map(f=>({h,f})));vals=rows.map(({h,f})=>indicatorEffectiveFicheAnswer(h,f,src,qc)).filter(v=>v!==undefined&&v!==null&&v!==""&&!(Array.isArray(v)&&!v.length));if(cfg.groupBy){const groupSrc=indicatorFicheQuestion(cfg.groupBy,typeCode);pairs=rows.map(({h,f})=>[groupSrc?indicatorEffectiveFicheAnswer(h,f,groupSrc,cfg.groupBy):f.answers?.[cfg.groupBy],indicatorEffectiveFicheAnswer(h,f,src,qc)])}}else{src=(state.definition?.questions||[]).find(x=>String(codeOf(x.Question_Code))===String(qc)&&!resolveRefCode(x.TypeFiche_Code,state.definition?.ficheTypes||[],"TypeFiche_Code"));if(!src)continue;vals=hydrated.map(h=>h.principalAnswers?.[qc]).filter(v=>v!==undefined&&v!==null&&v!==""&&!(Array.isArray(v)&&!v.length));if(cfg.groupBy)pairs=hydrated.map(h=>[h.principalAnswers?.[cfg.groupBy],h.principalAnswers?.[qc]])}const ft=kind==="fq"?indicatorFicheType(typeCode):null,labelText=`${kind==="fq"&&ft?`${first(ft,["Libelle_singulier","Libellé_singulier","Libelle","Nom"],typeCode)} — `:""}${first(src,["Libelle","Libellé","Titre"],qc)}`;if(cfg.groupBy){const groupSrc=kind==="fq"?indicatorFicheQuestion(cfg.groupBy,typeCode):(state.definition?.questions||[]).find(x=>String(codeOf(x.Question_Code))===String(cfg.groupBy)&&!resolveRefCode(x.TypeFiche_Code,state.definition?.ficheTypes||[],"TypeFiche_Code"));if(groupSrc){blocks.push(indicatorCrossBlock(src,groupSrc,pairs,cfg.stats,cfg.chart,labelText,cfg.display));continue}}blocks.push(indicatorNumeric(src)?indicatorNumericBlock(vals,cfg.stats,labelText,cfg.chart,cfg.display):indicatorCategoricalBlock(src,vals,cfg.stats,cfg.chart,labelText,cfg.display))}return `<section class="content-indicators" id="indicator-${escapeHtml(codeOf(q.Question_Code))}" data-display-block="${escapeHtml(codeOf(q.Question_Code))}"><h3 style="${escapeHtml(labelStyle(q))}">📊 ${escapeHtml(title)}</h3><div style="display:grid;gap:14px">${blocks.join("")||'<div class="help">Aucune donnée disponible pour les indicateurs sélectionnés dans cette campagne.</div>'}</div></section>`}
 function renderIndicatorsSafe(q){try{return renderIndicators(q)}catch(e){console.error("[Gristionnaire] Erreur bloc Indicateurs",codeOf(q?.Question_Code),e);const qc=escapeHtml(codeOf(q?.Question_Code));const title=escapeHtml(first(q,["Libelle","Libellé","Titre"],"Indicateurs"));return `<section class="content-indicators" id="indicator-${qc}" data-display-block="${qc}"><h3 style="${escapeHtml(labelStyle(q))}">📊 ${title}</h3><div class="help"><strong>Impossible de calculer ce bloc Indicateurs.</strong><br><small>Les autres éléments de la section restent accessibles.</small></div></section>`}}
-// V3.8 TEST : les comparaisons sont strictement limitées à la réponse courante.
-function comparisonPeriods(){return state.periodConfig?.enabled?(state.periodConfig.periods||[]).filter(p=>["ouverte","cloturee","clôturée"].includes(String(p.Statut||"").trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,""))):[];}
-// Les calculs complémentaires sont facultatifs : seuls les KPI numériques ayant
-// le même intitulé et la même unité dans les deux périodes sont comparés.
-function comparisonParseNumber(text){
-  const value=String(text||"").trim().replace(/[\u00a0\u202f\s]/g,"");
-  // Pas de conversion silencieuse d'une chaîne qualitative en nombre.
-  if(!/^[+\-]?(?:\d[\d.,]*|[.,]\d+)(?:%|€)?$/.test(value))return null;
-  const unit=value.endsWith("%")?"%":value.endsWith("€")?"€":"";
-  const raw=unit?value.slice(0,-1):value;
-  const comma=raw.lastIndexOf(","),dot=raw.lastIndexOf(".");
-  const decimal=comma>dot?",":dot>comma?".":"";
-  let normal=raw;
-  if(comma>=0&&dot>=0)normal=raw.replace(decimal===","?/\./g:/,/g,"").replace(decimal, ".");
-  else if(decimal===",")normal=raw.replace(",",".");
-  else if(decimal==="."&&/\.\d{3}$/.test(raw)&&!raw.includes(","))normal=raw.replace(".","");
-  const number=Number(normal);
-  return Number.isFinite(number)?{number,unit}:null;
-}
-function comparisonKpis(html){
-  const tmp=document.createElement("div");tmp.innerHTML=html;
-  const found=new Map();
-  const add=(title,name,text,isTotal=false)=>{
-    const metric=comparisonParseNumber(text);
-    if(!title||!name||!metric)return;
-    found.set(`${title} ${name}`,{title,name,isTotal,...metric});
-  };
-  tmp.querySelectorAll(".indicator-card").forEach(card=>{
-    const title=card.querySelector("h4")?.textContent?.trim()||"";
-    // Les KPI simples conservent leur fonctionnement historique.
-    card.querySelectorAll("small").forEach(label=>{
-      const valueEl=label.nextElementSibling;
-      if(valueEl?.tagName==="DIV")add(title,label.textContent.trim(),valueEl.textContent);
-    });
-    // Un regroupement produit un tableau : les colonnes peuvent être des
-    // effectifs, sommes, moyennes... Les clés incluent la modalité ET la mesure.
-    // Une catégorie absente n'est pas convertie artificiellement en zéro.
-    card.querySelectorAll("table").forEach(table=>{
-      const heads=[...table.querySelectorAll("thead tr:last-child th,thead tr:last-child td")]
-        .map(cell=>cell.textContent.trim());
-      if(heads.length<2)return;
-      table.querySelectorAll("tbody tr").forEach(tr=>{
-        const cells=[...tr.children].filter(el=>/^(TH|TD)$/.test(el.tagName));
-        if(cells.length!==heads.length)return;
-        const group=cells[0].textContent.trim();
-        if(!group)return;
-        const isTotal=group.toLocaleLowerCase("fr-FR")==="total"||Boolean(tr.closest("tfoot"));
-        for(let i=1;i<cells.length;i++){
-          const measure=heads[i]||`Mesure ${i}`;
-          add(title,`${group} — ${measure}`,cells[i].textContent,isTotal);
-        }
-      });
-    });
-    // Ne lire que les lignes de données marquées par les rendus catégoriels.
-    // Les graphiques (dont les secteurs) peuvent afficher les mêmes valeurs :
-    // les parcourir produirait des doublons et des libellés incorrects.
-    card.querySelectorAll('.comparison-modality-row[data-comparison-modality]').forEach(row=>{
-      const modality=String(row.getAttribute('data-comparison-modality')||'').trim();
-      const count=row.querySelector(':scope > strong');
-      if(modality&&modality.toLowerCase()!=="total"&&count){
-        add(title,`${modality} — Effectif`,count.textContent);
-      }
-    });
-    card.querySelectorAll('.comparison-total-row[data-comparison-total]').forEach(row=>{
-      const measure=row.getAttribute('data-comparison-total')||'Effectif';
-      const count=row.querySelector(':scope > strong');
-      if(count)add(title,`Total — ${measure}`,count.textContent,true);
-    });
-  });
-  return found;
-}
-function comparisonFormatNumber(value,unit=""){
-  const n=new Intl.NumberFormat("fr-FR",{maximumFractionDigits:2}).format(value);
-  return `${value>0?"+":""}${n}${unit==="%"?" points":unit?` ${unit}`:""}`;
-}
-// V3.9 — Une seule extraction par période, sans lecture de réponses d'autres participants.
-function comparisonSeries(q,periods){
-  return periods.map(p=>{
-    const html=renderIndicators(q,String(p.Periode_Code),true);
-    return {code:String(p.Periode_Code),label:String(p.Libelle||p.Periode_Code),html,kpis:comparisonKpis(html)};
-  });
-}
-function comparisonFormatValue(metric){
-  if(!metric)return '—';
-  const formatted=new Intl.NumberFormat('fr-FR',{maximumFractionDigits:2}).format(metric.number);
-  return `${formatted}${metric.unit==='%'?' %':metric.unit?` ${metric.unit}`:''}`;
-}
-function comparisonNumericRows(series){
-  if(series.length<2)return [];
-  // L'union des indicateurs préserve les cas où une période n'a pas de valeur.
-  const keys=[...new Set(series.flatMap(p=>[...p.kpis.keys()]))];
-  return keys.map(key=>{
-    const values=series.map(p=>p.kpis.get(key)||null);
-    const metrics=values.filter(Boolean);
-    if(!metrics.length||new Set(metrics.map(x=>x.unit)).size!==1)return null;
-    return {key,unit:metrics[0].unit,title:metrics[0].title,name:metrics[0].name,isTotal:metrics[0].isTotal===true,values};
-  }).filter(Boolean);
-}
-function comparisonVisibleRows(series,mode='auto'){
-  const rows=comparisonNumericRows(series);
-  if(mode==='always')return rows;
-  if(mode==='never')return rows.filter(r=>!r.isTotal);
-  const groups=new Map();
-  for(const row of rows){
-    if(row.isTotal)continue;
-    const base=String(row.name||'').split(' — ').slice(0,-1).join(' — ')||String(row.name||'');
-    const set=groups.get(row.title)||new Set();set.add(base);groups.set(row.title,set);
-  }
-  return rows.filter(r=>!r.isTotal||(groups.get(r.title)?.size||0)>1);
-}
-function renderComparisonTable(series,options,reference){
-  const rows=comparisonVisibleRows(series,options.tableTotals||"auto");
-  if(!rows.length)return '<div class="help" role="status">Aucun indicateur numérique comparable. Consultez les détails des périodes ci-dessous.</div>';
-  const referenceIndex=Math.max(0,series.findIndex(p=>p.code===reference));
-  const others=series.map((p,index)=>({p,index})).filter(x=>x.index!==referenceIndex);
-  const extraHead=others.map(({p})=>`${options.showDiff?`<th scope="col">Écart vs ${escapeHtml(series[referenceIndex].label)}<br><small>${escapeHtml(p.label)}</small></th>`:''}${options.showPercent?`<th scope="col">Évolution vs ${escapeHtml(series[referenceIndex].label)}<br><small>${escapeHtml(p.label)}</small></th>`:''}`).join('');
-  const header=`<thead><tr><th scope="col">Indicateur</th>${series.map(p=>`<th scope="col">${escapeHtml(p.label)}</th>`).join('')}${extraHead}</tr></thead>`;
-  // La clé métier complète reste inchangée, mais l'affichage ne répète pas
-  // « Événements — par Structure détaillée » sur chaque modalité.
-  const displayInfo=row=>{
-    const title=String(row.title||'');
-    const name=String(row.name||'');
-    const cut=name.lastIndexOf(' — ');
-    if(cut>=0&&title.includes(' — par '))return {
-      group:name.slice(cut+3).trim(),
-      modality:name.slice(0,cut).trim(),
-      ventilated:true
-    };
-    return {group:title,modality:name,ventilated:false};
-  };
-  const groupLabels=new Map();
-  for(const row of rows){
-    const d=displayInfo(row);
-    if(!groupLabels.has(d.group))groupLabels.set(d.group,new Set());
-    groupLabels.get(d.group).add(row.title);
-  }
-  const body=rows.map((row,rowIndex)=>{
-    const d=displayInfo(row);
-    const previous=rowIndex?displayInfo(rows[rowIndex-1]):null;
-    // Si deux indicateurs distincts portent le même nom de mesure,
-    // on précise leur origine pour éviter toute ambiguïté.
-    const sectionLabel=groupLabels.get(d.group).size>1
-      ?`${d.group} (${row.title})`:d.group;
-    const previousLabel=previous&&(groupLabels.get(previous.group).size>1
-      ?`${previous.group} (${rows[rowIndex-1].title})`:previous.group);
-    const section=sectionLabel!==previousLabel
-      ?`<tr class="comparison-measure-heading"><th colspan="${1+series.length+others.length*(Number(Boolean(options.showDiff))+Number(Boolean(options.showPercent)))}" scope="colgroup" style="text-align:left;background:#eef3fa;padding:9px 12px;font-weight:700">${escapeHtml(sectionLabel)}</th></tr>`:'';
-    const base=row.values[referenceIndex];
-    const cell=row.values.map(v=>`<td>${escapeHtml(comparisonFormatValue(v))}</td>`).join('');
-    const extras=others.map(({index})=>{
-      const current=row.values[index];
-      if(!base||!current)return `${options.showDiff?'<td>—</td>':''}${options.showPercent?'<td>—</td>':''}`;
-      const delta=current.number-base.number,ratio=base.number===0?null:100*delta/Math.abs(base.number);
-      const trend=delta>0?'↗':delta<0?'↘':'→';
-      const trendClass=delta>0?'comparison-up':delta<0?'comparison-down':'comparison-flat';
-      const icon=options.showTrend?`<span class="comparison-trend ${trendClass}" aria-label="${delta>0?'Hausse':delta<0?'Baisse':'Stable'}">${trend}</span> `:'';
-      const diff=options.showDiff?`<td>${icon}${escapeHtml(comparisonFormatNumber(delta,row.unit))}</td>`:'';
-      const percent=options.showPercent?`<td>${ratio===null?'Non calculable':`${!options.showDiff?icon:''}${escapeHtml(comparisonFormatNumber(ratio,''))} %`}</td>`:'';
-      return diff+percent;
-    }).join('');
-    return `${section}<tr${row.isTotal?' class="comparison-total-highlight"':''}><th scope="row">${escapeHtml(d.modality)}</th>${cell}${extras}</tr>`;
-  }).join('');
-  const note=options.showDiff||options.showPercent?'<p class="help">Chaque écart compare la période indiquée à la référence choisie. Pour les indicateurs en %, les écarts sont en points ; une valeur de référence nulle rend l’évolution relative non calculable.</p>':'';
-  return `<section class="comparison-changes"><div class="comparison-table-scroll"><table>${header}<tbody>${body}</tbody></table></div>${note}</section>`;
-}
-function comparisonChartData(series){
-  const rows=comparisonNumericRows(series).filter(r=>!r.isTotal||state.comparison.chartTotals);
-  const metrics=rows.filter(row=>row.values.every(Boolean)).map(row=>({...row,numbers:row.values.map(v=>v.number)}));
-  const groups=new Map();
-  for(const m of metrics.filter(x=>!x.isTotal)){const key=`${m.title}\u0000${m.unit}`;if(!groups.has(key))groups.set(key,[]);groups.get(key).push(m);}
-  return {metrics,groups:[...groups.entries()].filter(([,items])=>items.length>=2&&items.every(x=>x.numbers.every(v=>v>=0)))};
-}
-function comparisonSvgChart(items,labels,type){
-  if(!items.length||!labels.length)return '';
-  const n=labels.length,width=Math.max(760,n*105+150),height=310,left=75,right=35,top=25,bottom=96;
-  const plotW=width-left-right,plotH=height-top-bottom;
-  const fmt=x=>new Intl.NumberFormat('fr-FR',{maximumFractionDigits:2}).format(x);
-  const svgText=(x,y,value,attrs='')=>`<text x="${x}" y="${y}" ${attrs}>${escapeHtml(String(value))}</text>`;
-  const values=labels.map((_,i)=>type==='stacked'?items.reduce((sum,row)=>sum+row.numbers[i],0):items[0].numbers[i]);
-  const scaleValues=type==='stacked'?values:items.flatMap(item=>item.numbers);
-  // Graduations lisibles : pas arrondis (1, 2, 2,5, 5 × 10^n),
-  // et pas entier dès que toutes les données sont des comptages entiers.
-  const allInteger=items.every(row=>row.numbers.every(Number.isInteger));
-  const lo=Math.min(0,...scaleValues),hi=Math.max(0,...scaleValues);
-  const span=Math.max(hi-lo,allInteger?1:Math.abs(hi)*0.1,0.001);
-  const rough=span/4;
-  const magnitude=10**Math.floor(Math.log10(rough));
-  const niceStep=[1,2,2.5,5,10].map(x=>x*magnitude).find(x=>x>=rough)||10*magnitude;
-  const step=allInteger?Math.max(1,Math.ceil(niceStep)):niceStep;
-  let min=Math.floor(lo/step)*step,max=Math.ceil(hi/step)*step;
-  if(min===max)max=min+step;
-  const y=v=>top+(max-v)/(max-min)*plotH,base=y(0);
-  const tickValues=Array.from({length:Math.min(12,Math.round((max-min)/step)+1)},(_,i)=>min+i*step);
-  const ticks=tickValues.map(value=>{const yy=y(value);return `<line x1="${left}" y1="${yy}" x2="${width-right}" y2="${yy}" stroke="#e0e8f1"/>${svgText(left-9,yy+5,fmt(allInteger?Math.round(value):Number(value.toPrecision(10))),'text-anchor="end" font-size="12" fill="#50647b"')}`;}).join('');
-  const xs=labels.map((_,i)=>left+plotW*(i+.5)/n);
-  const barWidth=Math.min(95,plotW/n*.65);
-  let content='';
-  if(type==='line'){
-    const colors=['#2763a0','#c16e31'];
-    content=items.map((item,j)=>{
-      const color=colors[j%colors.length];
-      return `<polyline points="${xs.map((x,i)=>`${x},${y(item.numbers[i])}`).join(' ')}" fill="none" stroke="${color}" stroke-width="3"/>`+
-        xs.map((x,i)=>`<circle cx="${x}" cy="${y(item.numbers[i])}" r="5" fill="${color}"/>${svgText(x,y(item.numbers[i])-11-16*j,fmt(item.numbers[i]),'text-anchor="middle" font-size="12" font-weight="600" fill="'+color+'"')}`).join('');
-    }).join('');
-  }else if(type==='stacked'){
-    const colors=['#346fba','#e29a45','#45a48d','#9b80cf','#d16d77','#7d95ae'];
-    content=xs.map((x,i)=>{let accumulated=0;const segments=items.map((row,j)=>{const v=row.numbers[i],topY=y(accumulated+v),bottomY=y(accumulated);accumulated+=v;return `<rect x="${x-barWidth/2}" y="${topY}" width="${barWidth}" height="${Math.max(0,bottomY-topY)}" fill="${colors[j%colors.length]}"><title>${escapeHtml(row.name)} : ${escapeHtml(fmt(v))}</title></rect>`;}).join('');return segments+svgText(x,y(accumulated)-9,fmt(accumulated),'text-anchor="middle" font-size="12" font-weight="600" fill="#1d3552"');}).join('');
-    content+=`<g transform="translate(${left},${height-25})">${items.map((m,i)=>`<rect x="${(i%3)*200}" y="${Math.floor(i/3)*18}" width="9" height="9" fill="${colors[i%colors.length]}"/>${svgText((i%3)*200+15,9+Math.floor(i/3)*18,m.name.slice(0,22),'font-size="11" fill="#394b61"')}`).join('')}</g>`;
-  }else{
-    const colors=['#346fba','#c16e31'];
-    content=xs.map((x,i)=>items.map((item,j)=>{
-      const v=item.numbers[i],yy=y(v),bar=barWidth/items.length;
-      const offset=x-barWidth/2+j*bar;
-      const rectY=Math.min(yy,base),h=Math.max(1,Math.abs(base-yy));
-      return `<rect x="${offset}" y="${rectY}" width="${Math.max(1,bar-3)}" height="${h}" rx="3" fill="${colors[j%colors.length]}"><title>${escapeHtml(item.name)} : ${escapeHtml(fmt(v))}</title></rect>`;
-    }).join('')).join('');
-  }
-  if(type!=='stacked'&&items.length>1){
-    const colors=['#346fba','#c16e31'];
-    content+=items.map((item,j)=>`${svgText(left+j*225,height-30,`● ${item.name}`,'font-size="11" fill="'+colors[j%colors.length]+'"')}`).join('');
-  }
-  return `<div class="comparison-chart-scroll"><svg class="comparison-chart-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Graphique comparatif des périodes">${ticks}<line x1="${left}" y1="${base}" x2="${width-right}" y2="${base}" stroke="#71839b"/>${content}${xs.map((x,i)=>svgText(x,height-69,labels[i],'text-anchor="middle" font-size="12" fill="#263e59"')).join('')}</svg></div>`;
-}
-function renderComparisonChart(series){
-  if(!state.comparison.showChart)return '';
-  const {metrics,groups}=comparisonChartData(series);
-  if(!metrics.length)return '<div class="help">Aucun indicateur numérique commun à toutes les périodes sélectionnées pour construire un graphique.</div>';
-  const type=state.comparison.chartType||'bar';
-  const opts=type==='stacked'?groups.map(([key,items])=>({key,label:`${items[0].title} (${items.length} composantes)`})):metrics.map(m=>({key:m.key,label:`${m.title} — ${m.name}`}));
-  // Toujours afficher le sélecteur de type : une ventilation empilée impossible
-  // ne doit jamais enfermer le répondant dans un écran sans moyen de revenir.
-  if(!opts.length)return `<section class="comparison-chart-box"><div class="comparison-chart-fields"><label>Type de graphique<select data-comparison-chart-type><option value="bar">Barres</option><option value="line">Courbe</option><option value="stacked" selected>Barres empilées</option></select></label></div><p class="help" role="status">Aucune ventilation compatible avec un graphique empilé pour ces indicateurs. Sélectionnez « Barres » ou « Courbe » pour afficher un autre graphique.</p></section>`;
-  if(!opts.some(x=>x.key===state.comparison.chartMetric))state.comparison.chartMetric=opts[0].key;
-  const selected=state.comparison.chartMetric;
-  let items=type==='stacked'?(groups.find(([k])=>k===selected)?.[1]||[]):metrics.filter(x=>x.key===selected);
-  // Afficher le total comme deuxième série, uniquement lorsqu'il est de même
-  // titre, de même mesure et de même unité. Jamais dans un empilement.
-  if(type!=='stacked'&&state.comparison.chartTotals&&items.length===1&&!items[0].isTotal){
-    const metric=items[0];
-    const measure=String(metric.name).split(' — ').slice(-1)[0];
-    const total=metrics.find(m=>m.isTotal&&m.title===metric.title&&m.unit===metric.unit&&m.name===`Total — ${measure}`);
-    if(total)items=[metric,total];
-  }
-  const title=type==='stacked'?items[0]?.title:`${items[0]?.title} — ${items[0]?.name}`;
-  const select=opts.map(o=>`<option value="${escapeHtml(o.key)}" ${o.key===selected?'selected':''}>${escapeHtml(o.label)}</option>`).join('');
-  const note=type==='stacked'?'Vérifiez que les composantes positives et de même unité peuvent être additionnées.':'';
-  return `<section class="comparison-chart-box"><div class="comparison-chart-fields"><label>Type de graphique<select data-comparison-chart-type><option value="bar" ${type==='bar'?'selected':''}>Barres</option><option value="line" ${type==='line'?'selected':''}>Courbe</option><option value="stacked" ${type==='stacked'?'selected':''}>Barres empilées</option></select></label><label>Indicateur<select data-comparison-chart-metric>${select}</select></label></div><h4>${escapeHtml(title)}</h4>${comparisonSvgChart(items,series.map(p=>p.label),type)}<p class="help">${escapeHtml(note)}</p></section>`;
-}
-function renderIndicatorComparison(q){
-  const periods=comparisonPeriods();
-  if(periods.length<2||!state.response)return renderIndicatorsSafe(q);
-  const valid=new Set(periods.map(p=>String(p.Periode_Code)));
-  if(!Array.isArray(state.comparison.selected))state.comparison.selected=[];
-  state.comparison.selected=state.comparison.selected.filter(c=>valid.has(c));
-  if(!state.comparison.selected.length)state.comparison.selected=periods.slice(0,2).map(p=>String(p.Periode_Code));
-  if(!state.comparison.selected.includes(state.comparison.reference))state.comparison.reference=state.comparison.selected[0];
-  const header=`<div class="period-comparison-header"><button type="button" class="btn btn-small" data-comparison-toggle aria-expanded="${state.comparison.active}">${state.comparison.active?'Fermer la comparaison':'Comparer les périodes'}</button></div>`;
-  if(!state.comparison.active)return header+renderIndicatorsSafe(q);
-  const selectedPeriods=periods.filter(p=>state.comparison.selected.includes(String(p.Periode_Code)));
-  const selectors=periods.map(p=>`<label class="comparison-period-choice"><input type="checkbox" data-comparison-select="${escapeHtml(p.Periode_Code)}" ${state.comparison.selected.includes(String(p.Periode_Code))?'checked':''}><span>${escapeHtml(p.Libelle||p.Periode_Code)}</span></label>`).join('');
-  const referenceSelect=selectedPeriods.map(p=>`<option value="${escapeHtml(p.Periode_Code)}" ${String(p.Periode_Code)===state.comparison.reference?'selected':''}>${escapeHtml(p.Libelle||p.Periode_Code)}</option>`).join('');
-  const referenceControl=state.comparison.showDiff||state.comparison.showPercent?`<label class="comparison-reference-field">Période de référence<select data-comparison-reference>${referenceSelect}</select></label>`:'';
-  const toggle=(name,label,checked)=>`<label class="comparison-option"><input type="checkbox" data-comparison-option="${name}" ${checked?'checked':''}><span>${label}</span></label>`;
-  // Les trois panneaux conservent les attributs data-comparison-* utilisés par les événements existants.
-  const options=`<details class="comparison-options" ${state.comparison.optionsOpen?'open':''}><summary>Options d’affichage</summary><div class="comparison-settings-grid">
-    <section class="comparison-settings-group" aria-label="Comparaison"><h4>Comparaison</h4><p class="comparison-settings-hint">Colonnes facultatives du tableau</p>
-      ${toggle('showDiff','Écarts absolus',state.comparison.showDiff)}
-      ${toggle('showPercent','Évolutions en %',state.comparison.showPercent)}
-      ${toggle('showTrend','Flèches de variation',state.comparison.showTrend)}
-      ${referenceControl}
-    </section>
-    <section class="comparison-settings-group" aria-label="Totaux"><h4>Totaux</h4><p class="comparison-settings-hint">Présentation des lignes de total</p>
-      <label class="comparison-reference-field">Dans le tableau<select data-comparison-table-totals><option value="auto" ${state.comparison.tableTotals==='auto'?'selected':''}>Automatique (plusieurs modalités)</option><option value="always" ${state.comparison.tableTotals==='always'?'selected':''}>Toujours afficher</option><option value="never" ${state.comparison.tableTotals==='never'?'selected':''}>Ne pas afficher</option></select></label>
-      ${toggle('chartTotals','Dans le graphique (hors empilé)',state.comparison.chartTotals)}
-    </section>
-    <section class="comparison-settings-group" aria-label="Graphique"><h4>Graphique</h4><p class="comparison-settings-hint">Visualisation complémentaire</p>
-      ${toggle('showChart','Afficher un graphique',state.comparison.showChart)}
-      <p class="comparison-settings-hint">Le type de graphique et l’indicateur se choisissent sous le tableau.</p>
-    </section>
-  </div></details>`;
-  let table='',chart='',details='';
-  if(selectedPeriods.length>=2){
-    const series=comparisonSeries(q,selectedPeriods);
-    table=renderComparisonTable(series,state.comparison,state.comparison.reference);
-    chart=renderComparisonChart(series);
-    details=`<details class="comparison-details"><summary>Voir les graphiques et indicateurs détaillés</summary><div class="period-comparison-columns">${series.map(p=>`<div class="period-comparison-column"><h4>${escapeHtml(p.label)}</h4>${p.html}</div>`).join('')}</div></details>`;
-  }
-  const warn=selectedPeriods.length<2?'<p class="help" role="alert">Sélectionnez au moins deux périodes pour afficher la comparaison.</p>':'';
-  return `<section class="period-comparison-panel"><div class="period-comparison-header"><h3>Comparaison de mes indicateurs</h3>${header}</div><p class="help">Choisissez au moins deux périodes. Les calculs concernent uniquement votre propre réponse.</p><div class="comparison-period-choices">${selectors}</div>${options}${warn}${table}${chart}${selectedPeriods.length>=2?`<div class="comparison-export-actions"><span class="comparison-export-label">Télécharger la comparaison</span><button type="button" class="btn btn-small" data-comparison-export="excel">Tableau Excel</button><button type="button" class="btn btn-small" data-comparison-export="pdf">Tableau et graphique (PDF)</button>${state.comparison.showChart?'<button type="button" class="btn btn-small" data-comparison-export="png">Graphique PNG</button>':''}</div>`:''}${details}</section>`;
-}
-// V3.9.1 — Les exports portent uniquement sur le tableau déjà affiché pour la
-// réponse courante. Ils n'interrogent ni les autres répondants ni les tables Grist.
-function comparisonExportContext(){
-  const panel=document.querySelector('.period-comparison-panel');
-  const table=panel?.querySelector('.comparison-changes table');
-  if(!state.comparison.active||!table)throw new Error('Sélectionnez au moins deux périodes avec des indicateurs numériques.');
-  const periods=comparisonPeriods().filter(p=>(state.comparison.selected||[]).includes(String(p.Periode_Code)));
-  if(periods.length<2)throw new Error('Sélectionnez au moins deux périodes.');
-  const rows=[...table.querySelectorAll('tr')].map(tr=>[...tr.querySelectorAll('th,td')].map(td=>td.innerText?.trim()||td.textContent?.trim()||''));
-  const chart=state.comparison.showChart?panel.querySelector('.comparison-chart-svg'):null;
-  return {panel,table,rows,chart,periods,reference:periods.find(p=>String(p.Periode_Code)===state.comparison.reference)};
-}
-function comparisonExportFilename(suffix,extension){
-  const name=String(state.definition?.version?.Titre||state.definition?.version?.Libelle||'indicateurs');
-  const slug=safeExportPart(name)||'indicateurs';
-  return `Comparaison_${slug}_${suffix}.${extension}`;
-}
-function exportComparisonExcel(){
-  try{
-    const c=comparisonExportContext();
-    const meta=[['Comparaison des indicateurs'],['Périodes sélectionnées',c.periods.map(p=>p.Libelle||p.Periode_Code).join(' ; ')],['Période de référence',c.reference?.Libelle||''],['Écarts',state.comparison.showDiff?'Oui':'Non'],['Évolutions en %',state.comparison.showPercent?'Oui':'Non'],['Flèches',state.comparison.showTrend?'Oui':'Non'],[],...c.rows];
-    const sheets=[{name:'COMPARAISON',rows:meta}];
-    if(c.chart){
-      // L'export du graphique utilise les valeurs visibles et non des données d'autres participants.
-      const chartTitle=c.panel.querySelector('.comparison-chart-box h4')?.textContent||'Graphique';
-      sheets.push({name:'GRAPHIQUE',rows:[['Indicateur affiché',chartTitle],['Type de graphique',state.comparison.chartType],[],...c.rows]});
-    }
-    downloadExportBlob(writeWorkbook(sheets),comparisonExportFilename('tableau','xlsx'));
-  }catch(error){alert(`Export Excel impossible : ${error.message||error}`);}
-}
-async function exportComparisonPng(){
-  try{
-    const c=comparisonExportContext();
-    if(!c.chart)throw new Error('Activez « Afficher un graphique comparatif » pour télécharger une image.');
-    const svg=c.chart.cloneNode(true);
-    svg.setAttribute('xmlns','http://www.w3.org/2000/svg');
-    const vb=c.chart.viewBox.baseVal;
-    const w=vb?.width||800,h=vb?.height||350;
-    svg.setAttribute('width',w);svg.setAttribute('height',h);
-    const src=new Blob([new XMLSerializer().serializeToString(svg)],{type:'image/svg+xml;charset=utf-8'});
-    const uri=URL.createObjectURL(src);
-    try{
-      const img=new Image();
-      await new Promise((resolve,reject)=>{img.onload=resolve;img.onerror=()=>reject(new Error('Impossible de convertir le graphique en image.'));img.src=uri;});
-      const canvas=document.createElement('canvas');canvas.width=Math.ceil(w*2);canvas.height=Math.ceil(h*2);
-      const ctx=canvas.getContext('2d');if(!ctx)throw new Error('Canvas indisponible.');
-      ctx.scale(2,2);ctx.fillStyle='#ffffff';ctx.fillRect(0,0,w,h);ctx.drawImage(img,0,0,w,h);
-      const png=await new Promise((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(new Error('Conversion PNG impossible.')),'image/png'));
-      downloadExportBlob(png,comparisonExportFilename('graphique','png'));
-    }finally{URL.revokeObjectURL(uri);}
-  }catch(error){alert(`Export PNG impossible : ${error.message||error}`);}
-}
-function exportComparisonPdf(){
-  try{
-    const c=comparisonExportContext();
-    const title='Comparaison des indicateurs';
-    const labels=c.periods.map(p=>p.Libelle||p.Periode_Code).join(' · ');
-    const table=c.table.outerHTML;
-    const chart=c.chart?`<h2>${escapeHtml(c.panel.querySelector('.comparison-chart-box h4')?.textContent||'Graphique')}</h2>${c.chart.outerHTML}`:'';
-    const html=`<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>${title}</title><style>@page{size:A4 landscape;margin:12mm}body{font-family:Arial,sans-serif;color:#24344a}h1{font-size:21px}h2{font-size:15px;margin-top:22px}.meta{color:#53657e;margin-bottom:15px}table{border-collapse:collapse;width:100%;font-size:10px}th,td{border:1px solid #cbd5e1;padding:7px;text-align:left}thead th{background:#e9eff8}tr{break-inside:avoid}svg{width:100%;height:auto;max-height:380px}small{font-size:9px}</style></head><body><h1>${title}</h1><p class="meta">Périodes : ${escapeHtml(labels)}${c.reference?`<br>Période de référence : ${escapeHtml(c.reference.Libelle||c.reference.Periode_Code)}`:''}</p>${table}${chart}<script>window.addEventListener('load',()=>setTimeout(()=>window.print(),250));<\/script></body></html>`;
-    const w=window.open('','_blank');if(!w)throw new Error('Autorisez les fenêtres pop-up pour ouvrir le PDF.');
-    w.document.open();w.document.write(html);w.document.close();
-  }catch(error){alert(`Export PDF impossible : ${error.message||error}`);}
-}
 function personalizedDescriptionText(q,answers){const fallback=first(q,["Aide","Description","Texte_aide"],"");if(!isTrue(q.MP_Actif))return fallback;const rules=(()=>{try{const x=JSON.parse(q.MP_Regles||"[]");return Array.isArray(x)?x:[]}catch{return []}})(),source=String(q.MP_Question_Source||""),srcQ=(state.definition?.questions||[]).find(x=>codeOf(x.Question_Code)===source);let value=source?answers?.[source]:"";if((value===""||value==null)&&srcQ&&campaignLocksQuestion(srcQ)){const p=campaignPersonalization();if(p&&String(p.questionCode)===source)value=p.value}value=String(codeOf(value)||value||"");let hit=rules.find(r=>String(r.value)===value);if(!hit&&isTrue(q.MP_Heritage_Descendants)&&value&&srcQ){hit=rules.find(r=>hierarchyMatchSet(String(r.value),"value_descendants",srcQ).has(value))}return String(hit?.text??q.MP_Texte_Defaut??fallback??"")}
 
 
@@ -1386,8 +664,8 @@ function campaignPersonalization(){
 function applyCampaignPersonalization(){const p=campaignPersonalization();if(p)state.answers[p.questionCode]=p.value;return p}
 function campaignLocksQuestion(q){const p=campaignPersonalization();return Boolean(p&&p.questionCode===codeOf(q.Question_Code))}
 
-function renderControl(q, answers=state.answers, ficheMode=false, forcedReadOnly=false) {
-  const code=codeOf(q.Question_Code), kind=controlKind(q), value=answers[code] ?? "", locked=!ficheMode&&campaignLocksQuestion(q), importedLocked=!ficheMode&&isTrue(state.principalReadOnlyQuestions?.[code]), readOnly=isTrue(q.Lecture_seule)||locked||importedLocked||forcedReadOnly;
+function renderControl(q, answers=state.answers, ficheMode=false) {
+  const code=codeOf(q.Question_Code), kind=controlKind(q), value=answers[code] ?? "", locked=!ficheMode&&campaignLocksQuestion(q), readOnly=isTrue(q.Lecture_seule)||locked;
   const attrs=[
     `data-${ficheMode?"fiche-":""}question="${escapeHtml(code)}"`,
     q.Valeur_min!==""&&q.Valeur_min!=null?`min="${escapeHtml(q.Valeur_min)}"`:"",
@@ -1397,37 +675,13 @@ function renderControl(q, answers=state.answers, ficheMode=false, forcedReadOnly
     readOnly?"disabled":""
   ].filter(Boolean).join(" ");
   if (kind==="textarea") return `<textarea ${attrs}>${escapeHtml(value)}</textarea>`;
-  if (kind==="select") {const forced=locked?campaignPersonalization():null;const opts=[...(q.options??[])];if(locked&&forced&&String(forced.value)!==""&&!opts.some(o=>String(o.value)===String(forced.value)))opts.unshift({value:forced.value,label:forced.label||forced.value});if(isMultiSelectList(q)){const selected=new Set(Array.isArray(value)?value.map(String):value?[String(value)]:[]),labels=opts.filter(o=>selected.has(String(o.value))).map(o=>o.label),open=state.openMultiSelect===`${ficheMode?"f":"p"}:${code}`,summary=open?"Sélectionner des modalités":(labels.length?labels.join(", "):"— Sélectionner —");return `<div class="select-group multi-select-group"><details class="multi-select-dropdown" data-multiselect-details="${escapeHtml(code)}" data-multiselect-scope="${ficheMode?"f":"p"}"${open?" open":""}><summary><span>${escapeHtml(summary)}</span><small>${selected.size?`${selected.size} sélection${selected.size>1?"s":""}`:""}</small></summary><div class="multi-select-panel">${opts.map(o=>`<label class="multi-select-option"><input type="checkbox" data-multiselect="1" data-${ficheMode?"fiche-":""}question="${escapeHtml(code)}" value="${escapeHtml(o.value)}" data-exclusive="${o.exclusive?"1":"0"}"${selected.has(String(o.value))?" checked":""}${readOnly?" disabled":""}><span>${escapeHtml(o.label)}</span></label>`).join("")}</div></details>${!readOnly?`<button type="button" class="clear-answer" data-${ficheMode?"clear-fiche-question":"clear-question"}="${escapeHtml(code)}">Effacer la réponse</button>`:""}</div>`;}return `<div class="select-group"><select ${attrs}><option value="">— Sélectionner —</option>${opts.map(o=>`<option value="${escapeHtml(o.value)}"${String(value)===String(o.value)?" selected":""}>${escapeHtml(o.label)}</option>`).join("")}</select>${!readOnly?`<button type="button" class="clear-answer" data-${ficheMode?"clear-fiche-question":"clear-question"}="${escapeHtml(code)}">Effacer la réponse</button>`:""}</div>`;}
+  if (kind==="select") {const forced=locked?campaignPersonalization():null;const opts=[...(q.options??[])];if(locked&&forced&&String(forced.value)!==""&&!opts.some(o=>String(o.value)===String(forced.value)))opts.unshift({value:forced.value,label:forced.label||forced.value});if(isMultiSelectList(q)){const selected=new Set(Array.isArray(value)?value.map(String):value?[String(value)]:[]),labels=opts.filter(o=>selected.has(String(o.value))).map(o=>o.label),summary=labels.length?labels.join(", "):"— Sélectionner —",open=state.openMultiSelect===`${ficheMode?"f":"p"}:${code}`;return `<div class="select-group multi-select-group"><details class="multi-select-dropdown" data-multiselect-details="${escapeHtml(code)}" data-multiselect-scope="${ficheMode?"f":"p"}"${open?" open":""}><summary><span>${escapeHtml(summary)}</span><small>${selected.size?`${selected.size} sélection${selected.size>1?"s":""}`:""}</small></summary><div class="multi-select-panel">${opts.map(o=>`<label class="multi-select-option"><input type="checkbox" data-multiselect="1" data-${ficheMode?"fiche-":""}question="${escapeHtml(code)}" value="${escapeHtml(o.value)}" data-exclusive="${o.exclusive?"1":"0"}"${selected.has(String(o.value))?" checked":""}${readOnly?" disabled":""}><span>${escapeHtml(o.label)}</span></label>`).join("")}</div></details>${!readOnly?`<button type="button" class="clear-answer" data-${ficheMode?"clear-fiche-question":"clear-question"}="${escapeHtml(code)}">Effacer la réponse</button>`:""}</div>`;}return `<div class="select-group"><select ${attrs}><option value="">— Sélectionner —</option>${opts.map(o=>`<option value="${escapeHtml(o.value)}"${String(value)===String(o.value)?" selected":""}>${escapeHtml(o.label)}</option>`).join("")}</select>${!readOnly?`<button type="button" class="clear-answer" data-${ficheMode?"clear-fiche-question":"clear-question"}="${escapeHtml(code)}">Effacer la réponse</button>`:""}</div>`;}
   if (kind==="radio") return `<div class="radio-group">${q.options.map(o=>`<label class="radio-option"><input type="radio" name="${escapeHtml(code)}" data-${ficheMode?"fiche-":""}question="${escapeHtml(code)}" value="${escapeHtml(o.value)}"${String(value)===String(o.value)?" checked":""}${readOnly?" disabled":""}><span>${escapeHtml(o.label)}</span></label>`).join("")}${!readOnly?`<button type="button" class="clear-answer" data-${ficheMode?"clear-fiche-question":"clear-question"}="${escapeHtml(code)}">Effacer la réponse</button>`:""}</div>`;
   if (kind==="checkbox") {const selected=new Set(Array.isArray(value)?value.map(String):value?[String(value)]:[]);return `<div class="checkbox-group">${q.options.map(o=>`<label class="radio-option"><input type="checkbox" data-${ficheMode?"fiche-":""}question="${escapeHtml(code)}" value="${escapeHtml(o.value)}" data-exclusive="${o.exclusive?"1":"0"}"${selected.has(String(o.value))?" checked":""}${readOnly?" disabled":""}><span>${escapeHtml(o.label)}</span></label>`).join("")}${!readOnly?`<button type="button" class="clear-answer" data-${ficheMode?"clear-fiche-question":"clear-question"}="${escapeHtml(code)}">Effacer la réponse</button>`:""}</div>`;}
   return `<input type="${kind}" ${attrs} value="${escapeHtml(value)}"${kind==="number" && q.Nb_decimales!=null && q.Nb_decimales!=="" ? ` step="${1/(10**Number(q.Nb_decimales))}"` : ""}>`;
 }
 
 
-export function buildMatrixHeaderLevels(labels,separator="-"){
-  const sep=String(separator??"");
-  const source=(labels??[]).map(x=>String(x??"").trim());
-  if(!sep||!source.length||!source.some(x=>x.includes(sep)))return null;
-  const columns=source.map(label=>label.split(sep).map(part=>part.trim()));
-  const levelCount=Math.max(1,...columns.map(parts=>parts.length));
-  if(levelCount<2)return null;
-  columns.forEach(parts=>{while(parts.length<levelCount)parts.push("")});
-  const levels=[];
-  for(let level=0;level<levelCount;level++){
-    const cells=[];let index=0;
-    while(index<columns.length){
-      const value=columns[index][level];let span=1;
-      while(index+span<columns.length){
-        let same=true;
-        for(let parent=0;parent<=level;parent++){if(columns[index+span][parent]!==columns[index][parent]){same=false;break}}
-        if(!same)break;span++;
-      }
-      cells.push({label:value,colSpan:span});index+=span;
-    }
-    levels.push(cells);
-  }
-  return levels;
-}
 function matrixKind(q){
   const t=String(q?.Type_question ?? q?.Type ?? "").trim().toLowerCase();
   if(!t.includes("matrice")) return "";
@@ -1441,43 +695,28 @@ function matrixRows(q,def){
   const qc=codeOf(q.Question_Code);
   return sortByOrder((def.questions??[]).filter(r=>active(r)&&isTrue(r.Est_ligne_matrice)&&resolveRefCode(r.Question_parente_Code,def.questions,"Question_Code")===qc));
 }
-// Configuration commune à la campagne ; l'absence de paramètres conserve le comportement historique.
-function columnPolicy(c){
- const visibility=String(c.Visibilite_colonne||"Visible").trim().toLowerCase();
- const today=new Date(), day=Date.UTC(today.getFullYear(),today.getMonth(),today.getDate())/1000;
- const epoch=v=>{if(!v)return null;if(typeof v==="number")return v>1e12?v/1000:v;const ms=Date.parse(String(v));return Number.isFinite(ms)?ms/1000:null};
- const opening=epoch(c.Date_ouverture_colonne), locking=epoch(c.Date_verrouillage_colonne);
- const hidden=visibility.startsWith("masqu")||(opening!==null&&day<opening);
- return {hidden,readOnly:isTrue(c.Lecture_seule_colonne)||(locking!==null&&day>=locking)};
-}
-function matrixConfiguredColumns(q,def){const qc=codeOf(q.Question_Code);const src=["radio","checkbox"].includes(matrixKind(q))?def.choices:def.matrixColumns;return sortByOrder((src??[]).filter(c=>active(c)&&resolveRefCode(c.Question_Code,def.questions,"Question_Code")===qc));}
-function columnCode(c,q){return ["radio","checkbox"].includes(matrixKind(q))?codeOf(c.Choix_Code):codeOf(c.ColonneMatrice_Code)}
-function columnIsProtected(q,code,def=state.definition){const c=matrixConfiguredColumns(q,def).find(x=>String(columnCode(x,q))===String(code));if(!c)return false;const p=columnPolicy(c);return p.hidden||p.readOnly;}
 function matrixCols(q,def){
   const qc=codeOf(q.Question_Code);
   if(["radio","checkbox"].includes(matrixKind(q))) return sortByOrder((def.choices??[]).filter(c=>active(c)&&resolveRefCode(c.Question_Code,def.questions,"Question_Code")===qc)).map(c=>({id:c.id,code:codeOf(c.Choix_Code),label:first(c,["Libelle","Libellé","Valeur","Choix_Code"],codeOf(c.Choix_Code)),exclusive:isTrue(c.Exclusif)}));
-  return sortByOrder((def.matrixColumns??[]).filter(c=>active(c)&&resolveRefCode(c.Question_Code,def.questions,"Question_Code")===qc)).map(c=>({id:c.id,code:codeOf(c.ColonneMatrice_Code),label:first(c,["Libelle","Libellé","ColonneMatrice_Code"],codeOf(c.ColonneMatrice_Code)),required:isTrue(c.Obligatoire),min:c.Minimum,max:c.Maximum,decimals:c.Decimales,maxLength:c.Longueur_max,...columnPolicy(c)}));
+  return sortByOrder((def.matrixColumns??[]).filter(c=>active(c)&&resolveRefCode(c.Question_Code,def.questions,"Question_Code")===qc)).map(c=>({id:c.id,code:codeOf(c.ColonneMatrice_Code),label:first(c,["Libelle","Libellé","ColonneMatrice_Code"],codeOf(c.ColonneMatrice_Code)),required:isTrue(c.Obligatoire),min:c.Minimum,max:c.Maximum,decimals:c.Decimales,maxLength:c.Longueur_max}));
 }
 function matrixValue(answers,qc,rc,cc){return answers?.[qc]?.[rc]?.[cc] ?? "";}
-function renderMatrix(q,answers=state.answers,ficheMode=false,forcedReadOnly=false,conditionAnswers=answers){
-  const kind=matrixKind(q), qc=codeOf(q.Question_Code), rows=matrixRows(q,state.definition).map(row=>effectiveQuestion(row,state.definition,conditionAnswers)), cols=matrixCols(q,state.definition).filter(c=>!c.hidden);
-  const ro=isTrue(q.Lecture_seule)||responseIsLocked()||forcedReadOnly||(!ficheMode&&isTrue(state.principalReadOnlyQuestions?.[qc]));
-  if(!rows.length||!cols.length) return `<div class="matrix-empty">${!rows.length?"Matrice à configurer : aucune ligne.":"Aucune colonne actuellement visible pour cette matrice."}</div>`;
-  const multiHeader=["number","text"].includes(kind)&&isTrue(q.Matrice_entetes_multiniveaux);
-  const separator=String(q.Matrice_separateur_niveaux||"-");
-  const headerLevels=multiHeader?buildMatrixHeaderLevels(cols.map(c=>c.label),separator):null;
+function renderMatrix(q,answers=state.answers,ficheMode=false){
+  const kind=matrixKind(q), qc=codeOf(q.Question_Code), rows=matrixRows(q,state.definition), cols=matrixCols(q,state.definition);
+  const ro=isTrue(q.Lecture_seule)||responseIsLocked();
+  if(!rows.length||!cols.length) return `<div class="matrix-empty">Matrice à configurer : ${!rows.length?"aucune ligne":"aucune colonne"}.</div>`;
+  const head=cols.map(c=>`<th scope="col">${escapeHtml(c.label)}</th>`).join("");
   const body=rows.map(r=>{const rc=codeOf(r.Question_Code); const cells=cols.map(c=>{const v=kind==="radio"?(answers?.[qc]?.[rc] ?? ""):matrixValue(answers,qc,rc,c.code); const base=`data-matrix-question="${escapeHtml(qc)}" data-matrix-row="${escapeHtml(rc)}" data-matrix-col="${escapeHtml(c.code)}"${ficheMode?' data-matrix-fiche="1"':''}`;
-    if(kind==="radio") return `<td><input type="radio" name="mx_${escapeHtml(qc)}_${escapeHtml(rc)}" ${base} value="${escapeHtml(c.code)}"${String(v)===String(c.code)?" checked":""}${ro||c.readOnly?" disabled":""}><span class="matrix-mobile-label">${escapeHtml(c.label)}</span></td>`;
-    if(kind==="checkbox"){const arr=Array.isArray(answers?.[qc]?.[rc])?answers[qc][rc]:[];return `<td><input type="checkbox" ${base} value="${escapeHtml(c.code)}" data-exclusive="${c.exclusive?"1":"0"}"${arr.map(String).includes(String(c.code))?" checked":""}${ro||c.readOnly?" disabled":""}><span class="matrix-mobile-label">${escapeHtml(c.label)}</span></td>`;}
-    const attrs=[c.min!==""&&c.min!=null?`min="${escapeHtml(c.min)}"`:"",c.max!==""&&c.max!=null?`max="${escapeHtml(c.max)}"`:"",kind==="number"&&c.decimals!==""&&c.decimals!=null?`step="${1/(10**Number(c.decimals))}"`:"",kind==="text"&&Number(c.maxLength)>0?`maxlength="${escapeHtml(c.maxLength)}"`:"",ro||c.readOnly?"disabled":""].filter(Boolean).join(" ");
+    if(kind==="radio") return `<td><input type="radio" name="mx_${escapeHtml(qc)}_${escapeHtml(rc)}" ${base} value="${escapeHtml(c.code)}"${String(v)===String(c.code)?" checked":""}${ro?" disabled":""}><span class="matrix-mobile-label">${escapeHtml(c.label)}</span></td>`;
+    if(kind==="checkbox"){const arr=Array.isArray(answers?.[qc]?.[rc])?answers[qc][rc]:[];return `<td><input type="checkbox" ${base} value="${escapeHtml(c.code)}" data-exclusive="${c.exclusive?"1":"0"}"${arr.map(String).includes(String(c.code))?" checked":""}${ro?" disabled":""}><span class="matrix-mobile-label">${escapeHtml(c.label)}</span></td>`;}
+    const attrs=[c.min!==""&&c.min!=null?`min="${escapeHtml(c.min)}"`:"",c.max!==""&&c.max!=null?`max="${escapeHtml(c.max)}"`:"",kind==="number"&&c.decimals!==""&&c.decimals!=null?`step="${1/(10**Number(c.decimals))}"`:"",kind==="text"&&Number(c.maxLength)>0?`maxlength="${escapeHtml(c.maxLength)}"`:"",ro?"disabled":""].filter(Boolean).join(" ");
     return `<td><span class="matrix-mobile-label">${escapeHtml(c.label)}</span><input class="matrix-input" type="${kind}" ${base} ${attrs} value="${escapeHtml(v)}"></td>`;
   }).join("");
   const total=kind==="number"&&isTrue(q.Afficher_total_ligne)?`<td class="matrix-total" data-matrix-row-total="${escapeHtml(qc)}:${escapeHtml(rc)}">0</td>`:"";
-  return `<tr><th scope="row">${escapeHtml(first(r,["Libelle","Libellé","Titre"],rc))}${isRequiredQuestion(r)?' <span class="required">*</span>':""}${kind==="radio"&&!ro?`<button type="button" class="matrix-clear-row" data-clear-matrix-question="${escapeHtml(qc)}" data-clear-matrix-row="${escapeHtml(rc)}"${ficheMode?' data-clear-matrix-fiche="1"':""} aria-label="Effacer la réponse de cette ligne" title="Effacer la réponse">×</button>`:""}</th>${cells}${total}</tr>`;}).join("");
-  const hasRowTotal=kind==="number"&&isTrue(q.Afficher_total_ligne);
-  const header=headerLevels?headerLevels.map((cells,level)=>`<tr class="matrix-header-level matrix-header-level-${Math.min(level+1,4)}">${level===0?`<th class="matrix-corner" rowspan="${headerLevels.length}"></th>`:""}${cells.map(c=>`<th scope="${c.colSpan>1?"colgroup":"col"}" colspan="${c.colSpan}">${escapeHtml(c.label)}</th>`).join("")}${level===0&&hasRowTotal?`<th scope="col" class="matrix-total-header" rowspan="${headerLevels.length}">Total</th>`:""}</tr>`).join(""):`<tr><th class="matrix-corner"></th>${cols.map(c=>`<th scope="col">${escapeHtml(c.label)}</th>`).join("")}${hasRowTotal?'<th scope="col">Total</th>':""}</tr>`;
-  const foot=kind==="number"&&isTrue(q.Afficher_total_colonne)?`<tfoot><tr><th scope="row">Total</th>${cols.map(c=>`<td class="matrix-total" data-matrix-col-total="${escapeHtml(qc)}:${escapeHtml(c.code)}">0</td>`).join("")}${hasRowTotal?`<td class="matrix-total" data-matrix-grand-total="${escapeHtml(qc)}">0</td>`:""}</tr></tfoot>`:"";
-  return `<div class="matrix-wrap" data-matrix="${escapeHtml(qc)}"><table class="matrix-table"><thead>${header}</thead><tbody>${body}</tbody>${foot}</table></div>`;
+  return `<tr><th scope="row">${escapeHtml(first(r,["Libelle","Libellé","Titre"],rc))}${isRequiredQuestion(r)?' <span class="required">*</span>':""}</th>${cells}${total}</tr>`;}).join("");
+  const totalHead=kind==="number"&&isTrue(q.Afficher_total_ligne)?'<th scope="col">Total</th>':"";
+  const foot=kind==="number"&&isTrue(q.Afficher_total_colonne)?`<tfoot><tr><th scope="row">Total</th>${cols.map(c=>`<td class="matrix-total" data-matrix-col-total="${escapeHtml(qc)}:${escapeHtml(c.code)}">0</td>`).join("")}${isTrue(q.Afficher_total_ligne)?`<td class="matrix-total" data-matrix-grand-total="${escapeHtml(qc)}">0</td>`:""}</tr></tfoot>`:"";
+  return `<div class="matrix-wrap" data-matrix="${escapeHtml(qc)}"><table class="matrix-table"><thead><tr><th></th>${head}${totalHead}</tr></thead><tbody>${body}</tbody>${foot}</table></div>`;
 }
 
 function isDataTableQuestion(q){return String(q?.Type_question??q?.Type??"").toLowerCase()==="tableau_donnees"}
@@ -1507,11 +746,14 @@ function dataTotalColumns(q){try{const v=JSON.parse(q?.TD_Total_Columns||"[]");r
 function parseDataNumber(v){if(typeof v==="number")return Number.isFinite(v)?v:null;let x=String(v??"").trim().replace(/\s/g,"").replace(/€/g,"");if(!x)return null;if(x.includes(",")&&x.includes(".")){if(x.lastIndexOf(",")>x.lastIndexOf("."))x=x.replace(/\./g,"").replace(",",".");else x=x.replace(/,/g,"")}else x=x.replace(",",".");const n=Number(x);return Number.isFinite(n)?n:null}
 function renderDataTable(q,answers){const src=String(q.TD_Table_Source||""),all=state.definition?.dataTables?.[src]||[],cols=dataTableColumns(q);if(!src||!cols.length)return `<div class="data-table-empty">Tableau de données non configuré.</div>`;let rows=all;if(String(q.TD_Mode||"all")==="personalized"){const value=dataContextValue(q,answers),sourceQuestion=String(q.TD_Context_Source||"campaign")==="question"?(state.definition?.questions||[]).find(x=>codeOf(x.Question_Code)===String(q.TD_Context_Question||"")):(()=>{const rec=state.selectedRecord||{},campaign=(state.definition?.campaigns||[]).length===1?(state.definition.campaigns||[])[0]:null,raw=rec.Question_personnalisation_Code??campaign?.Question_personnalisation_Code;return(state.definition?.questions||[]).find(x=>String(x.id)===String(codeOf(raw))||codeOf(x.Question_Code)===String(codeOf(raw)))})();const allowed=hierarchyMatchSet(value,String(q.TD_Hierarchy_Mode||"exact"),sourceQuestion),key=String(q.TD_Key_Column||"");rows=value&&key?all.filter(r=>allowed.has(String(codeOf(r[key])??r[key]??""))):[]}if(!rows.length)return `<div class="data-table-empty">${escapeHtml(q.TD_NoData_Message||"Aucune donnée à afficher.")}</div>`;const totalCols=dataTotalColumns(q),showTotal=Boolean(q.TD_Show_Total);const totalRow=showTotal?`<tr class="data-total-row">${cols.map((c,i)=>{if(totalCols.includes(c.id)){const nums=rows.map(r=>parseDataNumber(r[c.id])).filter(n=>n!==null);return `<td><strong>${escapeHtml(sumNumbers(nums))}</strong></td>`}return `<td>${i===0?`<strong>${escapeHtml(q.TD_Total_Label||"Total")}</strong>`:""}</td>`}).join("")}</tr>`:"";return `<div class="readonly-data-table"><table><thead><tr>${cols.map(c=>`<th>${escapeHtml(c.label||c.id)}</th>`).join("")}</tr></thead><tbody>${rows.map(r=>`<tr>${cols.map(c=>`<td>${escapeHtml(r[c.id]??"")}</td>`).join("")}</tr>`).join("")}${totalRow}</tbody></table></div>`}
 
-function renderQuestionControl(q,answers=state.answers,ficheMode=false,forcedReadOnly=false,conditionAnswers=answers){return isDataTableQuestion(q)?renderDataTable(q,answers):matrixKind(q)?renderMatrix(q,answers,ficheMode,forcedReadOnly,conditionAnswers):renderControl(q,answers,ficheMode,forcedReadOnly);}
+function renderQuestionControl(q,answers=state.answers,ficheMode=false){return isDataTableQuestion(q)?renderDataTable(q,answers):matrixKind(q)?renderMatrix(q,answers,ficheMode):renderControl(q,answers,ficheMode);}
 function matrixErrors(q,answers={}){
-  return matrixValidationErrors(q,answers?.[codeOf(q.Question_Code)],state.definition??{},answers);
+  const errors=[]; const qc=codeOf(q.Question_Code), kind=matrixKind(q), rows=matrixRows(q,state.definition), cols=matrixCols(q,state.definition), data=answers?.[qc]??{};
+  for(const r of rows){const rc=codeOf(r.Question_Code), row=data[rc]??{};
+    if(kind==="radio"||kind==="checkbox"){const empty=kind==="checkbox"?!(Array.isArray(row)&&row.length):!row; if(isRequiredQuestion(r)&&empty)errors.push(`${first(r,["Libelle","Libellé","Titre"],rc)} : réponse obligatoire.`); continue;}
+    for(const c of cols){const v=row?.[c.code]??""; if((isRequiredQuestion(r)||c.required)&&(v===""||v==null))errors.push(`${first(r,["Libelle","Libellé","Titre"],rc)} / ${c.label} : champ obligatoire.`); if(v!==""&&kind==="number"){const n=Number(v);if(!Number.isFinite(n))errors.push(`${c.label} : nombre invalide.`);else{if(c.min!==""&&c.min!=null&&n<Number(c.min))errors.push(`${c.label} : minimum ${c.min}.`);if(c.max!==""&&c.max!=null&&n>Number(c.max))errors.push(`${c.label} : maximum ${c.max}.`);}}}
+  } return errors;
 }
-
 function updateMatrixTotals(root=document){
   root.querySelectorAll('[data-matrix]').forEach(w=>{const qc=w.dataset.matrix;const vals=[...w.querySelectorAll('input[data-matrix-question]')].filter(i=>i.type==='number');const n=i=>{const x=Number(i.value);return Number.isFinite(x)?x:0};
     w.querySelectorAll('[data-matrix-row-total]').forEach(el=>{const rc=el.dataset.matrixRowTotal.split(':').slice(1).join(':');el.textContent=String(cleanNumber(vals.filter(i=>i.dataset.matrixRow===rc).reduce((a,i)=>a+n(i),0)));});
@@ -1521,13 +763,9 @@ function updateMatrixTotals(root=document){
 }
 
 
-function renderFicheField(q, answers, forcedReadOnly=false,conditionAnswers=answers) {
+function renderFicheField(q, answers) {
   const qc=codeOf(q.Question_Code);
-  if(displayBlockKind(q)==="description"){
-    const title=first(q,["Libelle","Libellé","Titre"],""),text=personalizedDescriptionText(q,{...state.answers,...answers});
-    return `<div class="content-description fiche-description" data-display-block="${escapeHtml(qc)}">${title?`<div class="content-description-title" style="${escapeHtml(labelStyle(q))}">${richTextHtml(title)}</div>`:""}${text?`<div class="content-description-text">${richTextHtml(text)}</div>`:""}</div>`;
-  }
-  return `<div class="field${forcedReadOnly?" imported-readonly":""}" data-fiche-field="${escapeHtml(qc)}"><label style="${escapeHtml(labelStyle(q))}">${richTextHtml(first(q,["Libelle","Libellé","Titre"],qc))}${isRequiredQuestion(q)?' <span class="required" aria-label="obligatoire">*</span>':""}</label>${q.Aide?`<div class="help">${richTextHtml(q.Aide)}</div>`:""}${renderQuestionControl(q,answers,true,forcedReadOnly,conditionAnswers)}${forcedReadOnly?`<div class="import-readonly-note">Donnée préremplie en lecture seule</div>`:""}<div class="error" data-fiche-error="${escapeHtml(qc)}"></div>${(()=>{const issue=coherenceResult(q,answers[qc],{...state.answers,...conditionAnswers});return issue?.level==="warning"?`<div class="help" role="status">⚠ ${escapeHtml(issue.message)}</div>`:""})()}</div>`;
+  return `<div class="field" data-fiche-field="${escapeHtml(qc)}"><label style="${escapeHtml(labelStyle(q))}">${escapeHtml(first(q,["Libelle","Libellé","Titre"],qc))}${isRequiredQuestion(q)?' <span class="required" aria-label="obligatoire">*</span>':""}</label>${q.Aide?`<div class="help">${escapeHtml(q.Aide)}</div>`:""}${renderQuestionControl(q,answers,true)}<div class="error" data-fiche-error="${escapeHtml(qc)}"></div></div>`;
 }
 function displayFicheAnswer(type,def,fiche,questionCode) {
   if(!questionCode)return "";
@@ -1541,15 +779,14 @@ function displayFicheAnswer(type,def,fiche,questionCode) {
 }
 function ficheCardText(type,def,fiche,index) {
   const fallback=`${type.labelSingular} ${index+1}`;
-  const titleFromVariable=displayFicheAnswer(type,def,fiche,type.titleQuestionCode);
-  const summaries=(type.summaryQuestionCodes??[]).filter(questionCode=>!(titleFromVariable&&String(questionCode)===String(type.titleQuestionCode))).map(questionCode=>{
+  const summaries=(type.summaryQuestionCodes??[]).map(questionCode=>{
     const q=(type.questions??[]).find(x=>codeOf(x.Question_Code)===codeOf(questionCode));
     if(!q)return null;
     const value=displayFicheAnswer(type,def,fiche,questionCode);
     if(!value)return null;
     return {label:first(q,["Libelle","Libellé","Titre"],codeOf(q.Question_Code)),value};
   }).filter(Boolean);
-  return {identifier:ficheIdentifier(type,index,{subfiche:Boolean(type.parentCode)}),title:titleFromVariable||fallback,summaries};
+  return {identifier:`Fiche ${String(index+1).padStart(3,"0")}`,title:displayFicheAnswer(type,def,fiche,type.titleQuestionCode)||fallback,summaries};
 }
 
 export function filterAndSortFiches(list=[], ui={}) {
@@ -1560,7 +797,10 @@ export function filterAndSortFiches(list=[], ui={}) {
   for (const [questionCode,wanted] of Object.entries(filters)) {
     if (wanted!=="" && wanted!=null) rows=rows.filter(({fiche})=>(Array.isArray(fiche.answers?.[questionCode])?fiche.answers[questionCode].map(String).includes(String(wanted)):String(fiche.answers?.[questionCode] ?? "")===String(wanted)));
   }
-  return sortFicheRows(rows,ui.sort??ui.defaultSort??"recent",ui.titleForFiche);
+  const sort=ui.sort ?? "recent";
+  if(sort==="oldest") rows.sort((a,b)=>a.index-b.index);
+  else rows.sort((a,b)=>b.index-a.index);
+  return rows;
 }
 
 function ficheFilterQuestions(type,def) {
@@ -1606,15 +846,15 @@ export function validateFiche(type,def,answers={},principalAnswers={}) {
   const conditionAnswers={...principalAnswers,...answers};
   for (const q of visibleFicheQuestions(type,def,conditionAnswers)) {
     const code=codeOf(q.Question_Code);
-    const error=validateConfiguredQuestion(q,answers[code],def,conditionAnswers); if (error) errors[code]=error;
+    if(matrixKind(q)){const mx=matrixErrors(q,answers);if(mx.length)errors[code]=mx.join(" ");}
+    else {const error=validateQuestion(q,answers[code],true); if (error) errors[code]=error;}
   }
   return errors;
 }
 
-export function ficheCompleteness(type,def,fiche={},principalAnswers={},allFiches={}) {
+export function ficheCompleteness(type,def,fiche={},principalAnswers={}) {
   const errors=validateFiche(type,def,fiche.answers ?? {},principalAnswers);
-  const treeErrors=validateWholeResponse(def,{pages:[{sections:[],repeatableTypes:[{...type,minimum:0,maximum:null}]}]},principalAnswers,{...allFiches,[type.code]:[fiche]},validateQuestion,visibleFicheQuestions,ficheTypeVisible);
-  const complete=Object.keys(errors).length===0&&Object.keys(treeErrors.fiches).length===0;
+  const complete=Object.keys(errors).length===0;
   return complete ? {state:"complete",label:"Complet",complete:true} : {state:"incomplete",label:"À compléter",complete:false};
 }
 
@@ -1622,16 +862,9 @@ export function canAddFiche(type,list=[]) {
   if (!type.allowAdd) return false;
   return type.maximum==null || list.length<type.maximum;
 }
-function fichesForCurrentPeriod(fiches=state.fiches){
-  if(!state.periodConfig?.enabled)return fiches;
-  return Object.fromEntries(Object.entries(fiches).map(([code,list])=>[code,(list??[]).filter(f=>periodMatches(state.periodConfig,state.selectedPeriod,f))]));
-}
-
-export function validateFicheCounts(types=[],fiches={},def=state.definition,answers=state.answers) {
+export function validateFicheCounts(types=[],fiches={}) {
   const errors={};
-  fiches=fichesForCurrentPeriod(fiches);
   for (const type of types) {
-    if(!ficheTypeVisible(type,def,answers))continue;
     const count=(fiches[type.code] ?? []).length;
     const singular=String(type.labelSingular || "fiche").toLowerCase();
     const plural=String(type.labelPlural || `${singular}s`).toLowerCase();
@@ -1643,38 +876,22 @@ export function validateFicheCounts(types=[],fiches={},def=state.definition,answ
 
 export function renderRepeatableType(type,targetState,def,readOnly=false) {
   const list=targetState.fiches[type.code] ?? [];
-  const periods=targetState.periodConfig; // Affichage par période ; les indices restent ceux des listes complètes.
-
   const editor=targetState.ficheEditor?.typeCode===type.code ? targetState.ficheEditor : null;
-  const atMax=false; // Le maximum est calculé ci-dessous pour la période sélectionnée.
-  const ui=targetState.ficheListUi?.[type.code] ?? {};
-  const showSortControl=type.showSortControl!==false;
-  // Un tri personnalisé conservé en mémoire ne doit pas supplanter le tri par défaut si le sélecteur est masqué.
-  const selectedSort=normalizeDisplaySort(showSortControl?ui.sort??type.defaultSort:type.defaultSort);
-  const visibleRows=filterAndSortFiches(list,{
-    ...ui,
-    sort:selectedSort,
-    defaultSort:type.defaultSort,
-    titleForFiche:(fiche,index)=>ficheCardText(type,def,fiche,index).title
-  }).filter(({fiche})=>periodMatches(periods,targetState.selectedPeriod,fiche));
-  const shownList=list.filter(f=>periodMatches(periods,targetState.selectedPeriod,f));
-  // Le maximum est compté sur la période affichée, pas sur les archives.
-  const periodAtMax=type.maximum!=null && shownList.length>=type.maximum;
+  const atMax=!canAddFiche(type,list);
+  const ui=targetState.ficheListUi?.[type.code] ?? {query:"",sort:"recent"};
+  const visibleRows=filterAndSortFiches(list,ui);
   const hasActiveFilters=Object.values(ui.filters ?? {}).some(v=>v!=="" && v!=null);
-  const showSearchTools=list.length>=type.filterThreshold || Boolean(ui.query) || hasActiveFilters;
-  const showTools=showSearchTools || (list.length>=2 && showSortControl);
-  const filters=showSearchTools?ficheFilterTools(type,ui,def,list):"";
-  const sortControl=showSortControl ? `<label class="fiche-sort"><span>Trier</span><select data-fiche-sort="${escapeHtml(type.code)}"><option value="recent"${selectedSort==="recent"?" selected":""}>Plus récentes</option><option value="oldest"${selectedSort==="oldest"?" selected":""}>Plus anciennes</option><option value="title_asc"${selectedSort==="title_asc"?" selected":""}>Titre A → Z</option><option value="title_desc"${selectedSort==="title_desc"?" selected":""}>Titre Z → A</option></select></label>` : "";
-  const tools=showTools ? `<div class="fiche-list-tools">${showSearchTools?`<label class="fiche-search"><span class="sr-only">Rechercher dans les ${escapeHtml(type.labelPlural.toLowerCase())}</span><input type="search" placeholder="Rechercher…" value="${escapeHtml(ui.query ?? "")}" data-fiche-search="${escapeHtml(type.code)}"></label>${filters}`:""}${sortControl}${(ui.query||hasActiveFilters)?`<button type="button" class="btn btn-small fiche-reset" data-fiche-reset="${escapeHtml(type.code)}">Réinitialiser</button>`:""}</div>` : "";
-  const cards=visibleRows.map(({fiche,index})=>{const completeness=ficheCompleteness(type,def,fiche,targetState.answers??{},targetState.fiches),card=ficheCardText(type,def,fiche,index),locked=readOnly||fiche.readOnlyImport||!periodEditable(periods,fiche.periodeCode);const periodBadge=periods?.enabled?`<span class="fiche-period-badge">${escapeHtml(periodLabel(periods,fiche.periodeCode))}</span>`:"";return `<article class="fiche-card${fiche.readOnlyImport?" imported-readonly-card":""}"><div class="fiche-card-main"><div class="fiche-title-row"><strong class="fiche-title">${escapeHtml(card.title)}</strong> ${periodBadge}<span class="fiche-status fiche-status-${escapeHtml(completeness.state)}">${escapeHtml(completeness.label)}</span>${locked?` <span class="import-readonly-badge">Lecture seule</span>`:""}</div>${card.identifier?`<div class="fiche-identifier">${escapeHtml(card.identifier)}</div>`:""}${card.summaries.length?`<div class="fiche-summary">${card.summaries.map(item=>`<div class="fiche-summary-item"><span class="fiche-summary-label">${escapeHtml(item.label)} :</span> ${escapeHtml(item.value)}</div>`).join("")}</div>`:""}${subFicheOverview(type,fiche)}</div><div class="fiche-actions"><button type="button" class="btn btn-small" data-edit-fiche="${escapeHtml(type.code)}" data-index="${index}">${locked?"Consulter":"Modifier"}</button>${!locked && periodCanChangeStructure(periods,fiche.periodeCode) && canAddFiche(type,shownList)?`<button type="button" class="btn btn-small" data-duplicate-fiche="${escapeHtml(type.code)}" data-index="${index}">Dupliquer</button>`:""}${periods?.enabled && !fiche.readOnlyImport && !!fiche.periodeCode && (periods.selectable||[]).length && !periodCanChangeStructure(periods,fiche.periodeCode) && type.allowAdd ? `<button type="button" class="btn btn-small" data-copy-archive-fiche="${escapeHtml(type.code)}" data-index="${index}">Reprendre cette fiche</button>` : ""}${!locked && periodCanChangeStructure(periods,fiche.periodeCode) && type.allowDelete?`<button type="button" class="btn btn-small" data-delete-fiche="${escapeHtml(type.code)}" data-index="${index}">Supprimer</button>`:""}</div></article>`;}).join("");
-  const empty=shownList.length===0 ? `<p class="empty-fiches">${escapeHtml(type.emptyMessage||`Aucun ${type.labelSingular.toLowerCase()} saisi.`)}</p>` : visibleRows.length===0 ? `<p class="empty-fiches">Aucune fiche ne correspond aux critères.</p>` : "";
-  const editedFiche=editor&&editor.index!==null?list[editor.index]:null,editorReadOnly=readOnly||Boolean(editedFiche?.readOnlyImport)||(!!editedFiche&&!periodEditable(periods,editedFiche.periodeCode));
-  const editorHtml=editor ? `<div class="fiche-editor${editorReadOnly?" imported-readonly-card":""}" data-fiche-editor="${escapeHtml(type.code)}"><h3>${editorReadOnly?`Consulter ${escapeHtml(type.labelSingular.toLowerCase())}`:editor.index===null?`Ajouter ${escapeHtml(type.labelSingular.toLowerCase())}`:`Modifier ${escapeHtml(type.labelSingular.toLowerCase())}`}</h3>${visibleFicheQuestions(type,def,{...(targetState.answers??{}),...editor.answers}).map(q=>renderFicheField(q,editor.answers,editorReadOnly||isTrue(editedFiche?.readOnlyQuestions?.[codeOf(q.Question_Code)]),{...(targetState.answers??{}),...editor.answers})).join("")}${editor.index!==null && list[editor.index]?.elementId ? renderSubFiches(type,list[editor.index],editorReadOnly) : pendingSubFiches(type)}${editorReadOnly?`<div class="import-readonly-note">Fiche en lecture seule</div>`:`<div class="fiche-validation-summary" data-fiche-validation-summary role="alert" hidden></div>`}<div class="fiche-editor-actions"><button type="button" class="btn" data-cancel-fiche>${editorReadOnly?"Fermer":"Annuler"}</button>${editorReadOnly?"":`<button type="button" class="btn btn-primary" data-save-fiche>Enregistrer la fiche</button>`}</div></div>`:"";
-  const addLabel=`+ ${escapeHtml(type.addButtonLabel||`Ajouter un ${type.labelSingular.toLowerCase()}`)}`;
-  const canShowAdd=!readOnly && !editor && type.allowAdd && !periodAtMax && periodCanChangeStructure(periods,targetState.selectedPeriod);
+  const showTools=list.length>=type.filterThreshold || Boolean(ui.query) || hasActiveFilters;
+  const filters=ficheFilterTools(type,ui,def,list);
+  const tools=showTools ? `<div class="fiche-list-tools"><label class="fiche-search"><span class="sr-only">Rechercher dans les ${escapeHtml(type.labelPlural.toLowerCase())}</span><input type="search" placeholder="Rechercher…" value="${escapeHtml(ui.query ?? "")}" data-fiche-search="${escapeHtml(type.code)}"></label>${filters}<label class="fiche-sort"><span>Trier</span><select data-fiche-sort="${escapeHtml(type.code)}"><option value="recent"${ui.sort!=="oldest"?" selected":""}>Plus récentes</option><option value="oldest"${ui.sort==="oldest"?" selected":""}>Plus anciennes</option></select></label>${(ui.query||hasActiveFilters)?`<button type="button" class="btn btn-small fiche-reset" data-fiche-reset="${escapeHtml(type.code)}">Réinitialiser</button>`:""}</div>` : "";
+  const cards=visibleRows.map(({fiche,index})=>{const completeness=ficheCompleteness(type,def,fiche,targetState.answers??{}),card=ficheCardText(type,def,fiche,index);return `<article class="fiche-card"><div class="fiche-card-main"><div class="fiche-title-row"><strong class="fiche-title">${escapeHtml(card.title)}</strong> <span class="fiche-status fiche-status-${escapeHtml(completeness.state)}">${escapeHtml(completeness.label)}</span></div><div class="fiche-identifier">${escapeHtml(card.identifier)}</div>${card.summaries.length?`<div class="fiche-summary">${card.summaries.map(item=>`<div class="fiche-summary-item"><span class="fiche-summary-label">${escapeHtml(item.label)} :</span> ${escapeHtml(item.value)}</div>`).join("")}</div>`:""}</div><div class="fiche-actions"><button type="button" class="btn btn-small" data-edit-fiche="${escapeHtml(type.code)}" data-index="${index}">${readOnly?"Consulter":"Modifier"}</button>${!readOnly && type.allowDelete?`<button type="button" class="btn btn-small" data-delete-fiche="${escapeHtml(type.code)}" data-index="${index}">Supprimer</button>`:""}</div></article>`;}).join("");
+  const empty=list.length===0 ? `<p class="empty-fiches">${escapeHtml(type.emptyMessage||`Aucun ${type.labelSingular.toLowerCase()} saisi.`)}</p>` : visibleRows.length===0 ? `<p class="empty-fiches">Aucune fiche ne correspond aux critères.</p>` : "";
+  const editorHtml=editor ? `<div class="fiche-editor" data-fiche-editor="${escapeHtml(type.code)}"><h3>${readOnly?`Consulter ${escapeHtml(type.labelSingular.toLowerCase())}`:editor.index===null?`Ajouter ${escapeHtml(type.labelSingular.toLowerCase())}`:`Modifier ${escapeHtml(type.labelSingular.toLowerCase())}`}</h3>${visibleFicheQuestions(type,def,{...(targetState.answers??{}),...editor.answers}).map(q=>renderFicheField(q,editor.answers)).join("")}${editor.index!==null && list[editor.index]?.elementId ? renderSubFiches(type,list[editor.index],readOnly) : (type.children?.length ? `<p class="help">Enregistrez d’abord cette fiche pour pouvoir ajouter ses sous-fiches.</p>` : "")}${readOnly?"":`<div class="fiche-validation-summary" data-fiche-validation-summary role="alert" hidden></div>`}<div class="fiche-editor-actions"><button type="button" class="btn" data-cancel-fiche>${readOnly?"Fermer":"Annuler"}</button>${readOnly?"":`<button type="button" class="btn btn-primary" data-save-fiche>Enregistrer la fiche</button>`}</div></div>`:"";
+  const addLabel=`+ Ajouter un ${escapeHtml(type.labelSingular.toLowerCase())}`;
+  const canShowAdd=!readOnly && !editor && type.allowAdd;
   const addButton=canShowAdd?`<button type="button" class="btn btn-primary add-fiche" data-add-fiche="${escapeHtml(type.code)}" data-add-fiche-normal="${escapeHtml(type.code)}"${atMax?" disabled":""}>${addLabel}</button>`:"";
-  const floatingAdd=canShowAdd && shownList.length>=5 && !atMax ? `<button type="button" class="btn btn-primary add-fiche-floating" data-add-fiche="${escapeHtml(type.code)}" data-add-fiche-floating="${escapeHtml(type.code)}" aria-label="${addLabel}">+ Ajouter</button>` : "";
-  return `<section class="repeatable" data-fiche-type="${escapeHtml(type.code)}"><div class="repeatable-heading"><h3>${escapeHtml(type.labelPlural)}</h3><span>${shownList.length}${type.counterLabel?` ${escapeHtml(type.counterLabel)}`:` ${shownList.length>1?"fiches":"fiche"}`}</span></div>${tools}${cards}${empty}<div class="fiche-count-error" data-fiche-count-error="${escapeHtml(type.code)}"></div>${canShowAdd?`<div class="fiche-add-bottom">${addButton}</div>`:""}${editorHtml}${floatingAdd}</section>`;
+  const floatingAdd=canShowAdd && list.length>=5 && !atMax ? `<button type="button" class="btn btn-primary add-fiche-floating" data-add-fiche="${escapeHtml(type.code)}" data-add-fiche-floating="${escapeHtml(type.code)}" aria-label="${addLabel}">+ Ajouter</button>` : "";
+  return `<section class="repeatable" data-fiche-type="${escapeHtml(type.code)}"><div class="repeatable-heading"><h3>${escapeHtml(type.labelPlural)}</h3><span>${list.length}${type.counterLabel?` ${escapeHtml(type.counterLabel)}`:` ${list.length>1?"fiches":"fiche"}`}</span></div>${tools}${cards}${empty}<div class="fiche-count-error" data-fiche-count-error="${escapeHtml(type.code)}"></div>${canShowAdd?`<div class="fiche-add-bottom">${addButton}</div>`:""}${editorHtml}${floatingAdd}</section>`;
 }
 
 function scrollToEditor(selector){
@@ -1718,16 +935,13 @@ function render() {
   }
   if (state.pageIndex>=vm.pages.length) state.pageIndex=vm.pages.length-1;
   const page=vm.pages[state.pageIndex];
-  const archiveOverview=Boolean(state.periodConfig?.enabled && state.selectedPeriod==="__archives__");
-  const archiveSpace=Boolean(state.periodConfig?.enabled && (archiveOverview || state.selectedPeriod==="__historique__" || state.periodConfig?.periods?.some(p=>String(p.Periode_Code)===String(state.selectedPeriod) && String(p.Statut||"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase()==="cloturee")));
   const title=first(vm.version,["Titre","Titre_affiche","Nom"],"Questionnaire");
   const intro=first(vm.version,["Introduction","Texte_introduction"],"");
   const logo=first(vm.version,["Logo_Data","Logo_URL","Logo","Url_logo"],"");
   const logoSize=first(vm.version,["Logo_Taille"],"moyen");
   const logoAlign=first(vm.version,["Logo_Alignement"],"gauche");
   const footer=first(vm.version,["Pied_de_page","Pied_page","Footer"],"");
-  status.innerHTML=(state.previewMode?`<div class="status-info">Mode aperçu — aucune réponse ne sera enregistrée.</div>`:"")+(state.saving?`<div class="status-info">Enregistrement…</div>`:"")+(state.statusMessage?`<div class="status-info">${state.validationJustCompleted?richTextHtml(state.statusMessage):escapeHtml(state.statusMessage)}</div>`:"")+(state.saveError?`<div class="status-error">${escapeHtml(state.saveError)}${resumeRecoveryActionHtml()}</div>`:"")+(state.previewMode?"":resumeNotice());
-  bindResumeRecoveryAction();
+  status.innerHTML=(state.previewMode?`<div class="status-info">Mode aperçu — aucune réponse ne sera enregistrée.</div>`:"")+(state.saving?`<div class="status-info">Enregistrement…</div>`:"")+(state.statusMessage?`<div class="status-info">${escapeHtml(state.statusMessage)}</div>`:"")+(state.saveError?`<div class="status-error">${escapeHtml(state.saveError)}</div>`:"")+(state.previewMode?"":resumeNotice());
   const showProgress=isTrue(first(vm.version,["Afficher_progression","Afficher_barre_progression","Barre_progression"],true));
   const legacyShowToc=isTrue(first(vm.version,["Afficher_sommaire","Sommaire"],false));
   const tocMode=String(first(vm.version,["Mode_sommaire"],legacyShowToc?"toujours":"desactive"));
@@ -1738,14 +952,11 @@ function render() {
   const showReturnToc=tocMode==="accueil"&&state.pageIndex!==positionedTocPage&&isTrue(page.Afficher_retour_sommaire);
   const showValidationToc=(showToc||hasPositionedToc)&&isTrue(vm.version.Afficher_validation_sommaire);
   const locked=responseIsLocked();
-  const uniqueLinkMode=!state.previewMode&&isUniqueLinkCampaign(selectedCampaign());
-  const showResumeCopy=uniqueLinkMode&&Boolean(state.response?.Jeton_reprise);
-  const showManualSave=!state.previewMode&&!locked&&(uniqueLinkMode||state.pageIndex!==0);
   const completionBadge=status=>status?`<span class="toc-completion toc-completion-${status.state}">${escapeHtml(status.label)}</span>`:"";
   const questionHasRequiredPart=q=>{
     if(isDisplayBlock(q)||isDataTableQuestion(q))return false;
     if(isRequiredQuestion(q))return true;
-    if(matrixKind(q))return matrixRows(q,state.definition).some(r=>isRequiredQuestion(effectiveQuestion(r,state.definition,state.answers)))||matrixCols(q,state.definition).some(c=>c.required);
+    if(matrixKind(q))return matrixRows(q,state.definition).some(r=>isRequiredQuestion(r))||matrixCols(q,state.definition).some(c=>c.required);
     return false;
   };
   const sectionCompletionCore=section=>{
@@ -1753,63 +964,63 @@ function render() {
     if(!answerable.length)return null;
     const required=answerable.filter(questionHasRequiredPart);
     if(!required.length)return {state:"pending",label:"En attente",hasRequired:false};
-    const errors=required.some(q=>Boolean(validateConfiguredQuestion(q,state.answers[codeOf(q.Question_Code)],state.definition,state.answers)));
+    const errors=required.some(q=>matrixKind(q)?matrixErrors(q,state.answers).length>0:Boolean(validateQuestion(q,state.answers[codeOf(q.Question_Code)],true)));
     return errors?{state:"pending",label:"En attente",hasRequired:true}:{state:"complete",label:"Complété",hasRequired:true};
   };
-  const confirmationCompletion=(holder,base,questions=[])=>completionFromConfirmation(holder,base,questions,state.answers);
+  const confirmationCompletion=(holder,base,questions=[])=>{
+    if(!base)return null;
+    const mode=String(holder?.Mode_badge_completion||"automatique").trim().toLowerCase();
+    if(mode!=="question")return base;
+    if(base.hasRequired&&base.state==="pending")return base;
+    const questionCode=String(holder?.Question_badge_completion_Code||"").trim(),choiceCode=String(holder?.Choix_badge_completion_Code||"").trim();
+    if(!questionCode||!choiceCode)return {state:"pending",label:"En attente",hasRequired:base.hasRequired};
+    const q=questions.find(x=>codeOf(x.Question_Code)===questionCode);
+    if(!q)return {state:"pending",label:"En attente",hasRequired:base.hasRequired};
+    const answer=state.answers[questionCode],confirmed=Array.isArray(answer)?answer.map(String).includes(choiceCode):String(answer??"")===choiceCode;
+    return confirmed?{state:"complete",label:"Complété",hasRequired:base.hasRequired}:{state:"pending",label:"En attente",hasRequired:base.hasRequired};
+  };
   const sectionCompletion=section=>isTrue(section?.Afficher_badge_completion)?confirmationCompletion(section,sectionCompletionCore(section),section.questions??[]):null;
   const repeatableCompletion=type=>{
-    const list=(fichesForCurrentPeriod()[type.code]??[]);
-    const errors=validateWholeResponse(state.definition,{pages:[{sections:[],repeatableTypes:[type]}]},state.answers,fichesForCurrentPeriod(),validateQuestion,visibleFicheQuestions,ficheTypeVisible);
-    if(Object.keys(errors.fiches).length)return {state:"pending",label:"En attente",hasRequired:true};
-    const hasRequired=ficheTypeVisible(type,state.definition,state.answers)&&(type.minimum>0||list.some(f=>(type.children??[]).some(child=>child.minimum>0&&ficheTypeVisible(child,state.definition,{...state.answers,...(f.answers??{})}))));
-    return list.length||hasRequired?{state:"complete",label:"Complété",hasRequired}:{state:"pending",label:"En attente",hasRequired:false};
+    const list=state.fiches[type.code]??[];
+    const hasRequired=type.minimum>0;
+    if(!hasRequired)return list.length?{state:"complete",label:"Complété",hasRequired:false}:{state:"pending",label:"En attente",hasRequired:false};
+    if(list.length<type.minimum)return {state:"pending",label:"En attente",hasRequired:true};
+    for(const fiche of list){if(Object.keys(validateFiche(type,state.definition,fiche.answers??{},state.answers)).length)return {state:"pending",label:"En attente",hasRequired:true};}
+    return {state:"complete",label:"Complété",hasRequired:true};
   };
   const pageCompletion=page=>{
     if(!isTrue(page?.Afficher_badge_completion))return null;
-    const statuses=[...(page.sections??[]).map(sectionCompletionCore),...(page.repeatableTypes??[]).filter(type=>ficheTypeVisible(type,state.definition,state.answers)).map(repeatableCompletion)].filter(Boolean);
+    const statuses=[...(page.sections??[]).map(sectionCompletionCore),...(page.repeatableTypes??[]).map(repeatableCompletion)].filter(Boolean);
     if(!statuses.length)return null;
     const requiredStatuses=statuses.filter(x=>x.hasRequired);
     const automatic=requiredStatuses.length?(requiredStatuses.some(x=>x.state==="pending")?{state:"pending",label:"En attente",hasRequired:true}:{state:"complete",label:"Complété",hasRequired:true}):{state:"pending",label:"En attente",hasRequired:false};
     const pageQuestions=(page.sections??[]).flatMap(s=>s.questions??[]);
     return confirmationCompletion(page,automatic,pageQuestions);
   };
-  const renderTocHtml=(title="Sommaire",tocQuestion=null)=>{let ordered=vm.pages.map((p,pi)=>({p,pi})).filter(({p})=>!(p.Afficher_dans_sommaire===false||p.Afficher_dans_sommaire===0||String(p.Afficher_dans_sommaire).toLowerCase()==="false"));if(tocQuestion){let saved=[];try{const x=JSON.parse(tocQuestion.Sommaire_Ordre||"[]");if(Array.isArray(x))saved=x.map(String)}catch{}const rank=new Map(saved.map((c,i)=>[c,i]));ordered.sort((a,b)=>{const ac=String(codeOf(a.p.Page_Code)),bc=String(codeOf(b.p.Page_Code)),ai=rank.has(ac)?rank.get(ac):9999,bi=rank.has(bc)?rank.get(bc):9999;return ai-bi||a.pi-b.pi})}const cols=tocQuestion?Math.max(1,Math.min(3,Number(tocQuestion.Sommaire_Colonnes||1))):1,intro=tocQuestion?first(tocQuestion,["Aide","Description","Texte_aide"],""):"";return `<nav class="questionnaire-toc toc-cols-${cols}" aria-label="Sommaire du questionnaire">${title?`<div class="questionnaire-toc-title">${escapeHtml(title)}</div>`:""}${intro?`<div class="questionnaire-toc-intro">${richTextHtml(intro)}</div>`:""}<div class="toc-grid">${ordered.map(({p,pi})=>{const pc=codeOf(p.Page_Code);const pt=first(p,["Titre","Libelle","Libellé","Nom"],pc);const pageStatus=pageCompletion(p);const visibleSections=(p.sections??[]).filter(s=>{const st=first(s,["Titre","Libelle","Libellé","Nom"],"");const sd=first(s,["Description","Texte","Introduction","Texte_introduction"],"");const showInToc=!(s.Afficher_dans_sommaire===false||s.Afficher_dans_sommaire===0||String(s.Afficher_dans_sommaire).toLowerCase()==="false");return showInToc&&Boolean(st&&(s.questions?.length||sd));});const indicators=(p.sections??[]).flatMap(sec=>(sec.questions??[]).filter(q=>displayBlockKind(q)==="indicators"&&!(q.Indicateurs_Dans_Sommaire===false||q.Indicateurs_Dans_Sommaire===0||String(q.Indicateurs_Dans_Sommaire).toLowerCase()==="false")));return `<div class="toc-page${pi===state.pageIndex?" is-current":""}"><button type="button" class="toc-page-link" data-toc-page="${pi}"${pi===state.pageIndex?' aria-current="page"':''}><span class="toc-link-label">${escapeHtml(richTextPlain(pt))}</span>${completionBadge(pageStatus)}</button>${visibleSections.length||indicators.length?`<div class="toc-sections">${visibleSections.map(sec=>{const sc=codeOf(sec.Section_Code);const st=first(sec,["Titre","Libelle","Libellé","Nom"],sc);return `<button type="button" class="toc-section-link" data-toc-page="${pi}" data-toc-section="${escapeHtml(sc)}"><span class="toc-link-label">${escapeHtml(richTextPlain(st))}</span>${completionBadge(sectionCompletion(sec))}</button>`}).join("")}${indicators.map(iq=>`<button type="button" class="toc-section-link" data-toc-page="${pi}" data-toc-indicator="${escapeHtml(codeOf(iq.Question_Code))}"><span class="toc-link-label">📊 ${escapeHtml(richTextPlain(first(iq,["Libelle","Libellé","Titre"],"Indicateurs")))}</span></button>`).join("")}</div>`:""}</div>`}).join("")}</div>${showValidationToc?`<div class="toc-validation"><button type="button" class="btn btn-primary" data-validate-toc>${escapeHtml(finalValidationLabel(vm.version))}</button></div>`:""}</nav>`};
+  const renderTocHtml=(title="Sommaire",tocQuestion=null)=>{let ordered=vm.pages.map((p,pi)=>({p,pi})).filter(({p})=>!(p.Afficher_dans_sommaire===false||p.Afficher_dans_sommaire===0||String(p.Afficher_dans_sommaire).toLowerCase()==="false"));if(tocQuestion){let saved=[];try{const x=JSON.parse(tocQuestion.Sommaire_Ordre||"[]");if(Array.isArray(x))saved=x.map(String)}catch{}const rank=new Map(saved.map((c,i)=>[c,i]));ordered.sort((a,b)=>{const ac=String(codeOf(a.p.Page_Code)),bc=String(codeOf(b.p.Page_Code)),ai=rank.has(ac)?rank.get(ac):9999,bi=rank.has(bc)?rank.get(bc):9999;return ai-bi||a.pi-b.pi})}const cols=tocQuestion?Math.max(1,Math.min(3,Number(tocQuestion.Sommaire_Colonnes||1))):1,intro=tocQuestion?first(tocQuestion,["Aide","Description","Texte_aide"],""):"";return `<nav class="questionnaire-toc toc-cols-${cols}" aria-label="Sommaire du questionnaire">${title?`<div class="questionnaire-toc-title">${escapeHtml(title)}</div>`:""}${intro?`<div class="questionnaire-toc-intro">${escapeHtml(intro).replace(/\n/g,"<br>")}</div>`:""}<div class="toc-grid">${ordered.map(({p,pi})=>{const pc=codeOf(p.Page_Code);const pt=first(p,["Titre","Libelle","Libellé","Nom"],pc);const pageStatus=pageCompletion(p);const visibleSections=(p.sections??[]).filter(s=>{const st=first(s,["Titre","Libelle","Libellé","Nom"],"");const sd=first(s,["Description","Texte","Introduction","Texte_introduction"],"");const showInToc=!(s.Afficher_dans_sommaire===false||s.Afficher_dans_sommaire===0||String(s.Afficher_dans_sommaire).toLowerCase()==="false");return showInToc&&Boolean(st&&(s.questions?.length||sd));});const indicators=(p.sections??[]).flatMap(sec=>(sec.questions??[]).filter(q=>displayBlockKind(q)==="indicators"&&!(q.Indicateurs_Dans_Sommaire===false||q.Indicateurs_Dans_Sommaire===0||String(q.Indicateurs_Dans_Sommaire).toLowerCase()==="false")));return `<div class="toc-page${pi===state.pageIndex?" is-current":""}"><button type="button" class="toc-page-link" data-toc-page="${pi}"${pi===state.pageIndex?' aria-current="page"':''}><span class="toc-link-label">${escapeHtml(pt)}</span>${completionBadge(pageStatus)}</button>${visibleSections.length||indicators.length?`<div class="toc-sections">${visibleSections.map(sec=>{const sc=codeOf(sec.Section_Code);const st=first(sec,["Titre","Libelle","Libellé","Nom"],sc);return `<button type="button" class="toc-section-link" data-toc-page="${pi}" data-toc-section="${escapeHtml(sc)}"><span class="toc-link-label">${escapeHtml(st)}</span>${completionBadge(sectionCompletion(sec))}</button>`}).join("")}${indicators.map(iq=>`<button type="button" class="toc-section-link" data-toc-page="${pi}" data-toc-indicator="${escapeHtml(codeOf(iq.Question_Code))}"><span class="toc-link-label">📊 ${escapeHtml(first(iq,["Libelle","Libellé","Titre"],"Indicateurs"))}</span></button>`).join("")}</div>`:""}</div>`}).join("")}</div>${showValidationToc?`<div class="toc-validation"><button type="button" class="btn btn-primary" data-validate-toc>${escapeHtml(finalValidationLabel(vm.version))}</button></div>`:""}</nav>`};
   const tocHtml=showToc?renderTocHtml("Sommaire"):"";
   const completeness=responseCompleteness(state.definition,vm,state.answers,state.fiches,state.response);
-  // Le statut global de REPONSES ne décrit pas l'avancement d'une période.
-  // Ne pas afficher « Prêt à valider » quand cette validation est volontairement absente.
-  if(globalValidationForbidden() && !state.previewMode && completeness.state!=="validated"){
-    const savedElements=(state.definition?.responseElements||[]).filter(e=>
-      state.response && (String(codeOf(e.Reponse_Code))===String(state.response.id)||String(codeOf(e.Reponse_Code))===String(codeOf(state.response.Reponse_Code))) &&
-      String(e.Periode_Code||"")===String(state.selectedPeriod||"") && !isTrue(e.Supprime_logiquement));
-    completeness.label=savedElements.length?"Saisie enregistrée · Modifiable":"Saisie en cours";
-    completeness.state="ready";
-  }
   const themeBg=cssColor(state.definition.version?.Couleur_arriere_plan),themeBlocks=cssColor(state.definition.version?.Couleur_blocs),themePrimary=cssColor(state.definition.version?.Couleur_principale),themeTitles=cssColor(state.definition.version?.Couleur_titres);
   root.style.background=themeBg||"";root.style.minHeight=themeBg?"100vh":"";root.style.padding=themeBg?"16px":"";
   const mainTitleStyle=titleStyle({...state.definition.version,Couleur_titre:state.definition.version?.Couleur_titres},themeTitles);
   const themeCss=`<style data-questionnaire-theme>${themeBlocks?`.card,.section,.repeatable{background:${themeBlocks}!important}`:""}${themePrimary?`.btn-primary{background:${themePrimary}!important;border-color:${themePrimary}!important}.progress>div{background:${themePrimary}!important}`:""}${mainTitleStyle?`.questionnaire-title-row h1{${mainTitleStyle}}`:""}</style>`;
-  const actionFeedbackHtml=state.actionFeedback?`<div class="questionnaire-action-feedback ${state.actionFeedbackKind==="success"?"is-success":"is-busy"}" role="status" aria-live="polite">${state.actionFeedbackKind==="success"?'<span class="action-feedback-check" aria-hidden="true">✓</span>':'<span class="action-feedback-spinner" aria-hidden="true"></span>'}<span>${escapeHtml(state.actionFeedback)}</span></div>`:"";
-  root.innerHTML=themeCss+actionFeedbackHtml+`<div class="card">
-    <div class="respondent-toolbar"><div class="respondent-toolbar-status">${state.previewMode?'<span class="response-status">Aperçu</span>':`<span class="response-status response-status-${escapeHtml(completeness.state)}">${escapeHtml(completeness.label)}</span>`}</div><div class="respondent-toolbar-actions">${respondentExportButtons()}${showResumeCopy?`<button type="button" class="btn btn-small" data-copy-resume>Copier mon lien de reprise</button>`:""}${showManualSave?`<button type="button" class="btn btn-primary btn-small" data-save-quit${(state.ficheEditor||state.subFicheEditor)?' disabled title="Enregistrez d’abord la fiche en cours"':''}>Enregistrer</button>${(state.ficheEditor||state.subFicheEditor)?`<span class="help">Enregistrez d’abord la fiche en cours.</span>`:""}`:""}</div></div>
-    <header class="header">${logo?`<div class="questionnaire-logo logo-${escapeHtml(logoSize)} align-${escapeHtml(logoAlign)}"><img src="${escapeHtml(logo)}" alt=""></div>`:""}<div class="questionnaire-title-row"><h1>${richTextHtml(title)}</h1></div>${intro?`<div class="intro">${richTextHtml(intro)}</div>`:""}
+  root.innerHTML=themeCss+`<div class="card">
+    <div class="respondent-toolbar"><div class="respondent-toolbar-status">${state.previewMode?'<span class="response-status">Aperçu</span>':`<span class="response-status response-status-${escapeHtml(completeness.state)}">${escapeHtml(completeness.label)}</span>`}</div><div class="respondent-toolbar-actions">${respondentExportButtons()}${!state.previewMode&&state.response?.Jeton_reprise?`<button type="button" class="btn btn-small" data-copy-resume>Copier le lien de reprise</button>`:""}${!state.previewMode&&!locked?`<button type="button" class="btn btn-primary btn-small" data-save-quit${(state.ficheEditor||state.subFicheEditor)?' disabled title="Enregistrez d’abord la fiche en cours"':''}>Enregistrer</button>${(state.ficheEditor||state.subFicheEditor)?`<span class="help">Enregistrez d’abord la fiche en cours.</span>`:""}`:""}</div></div>
+    <header class="header">${logo?`<div class="questionnaire-logo logo-${escapeHtml(logoSize)} align-${escapeHtml(logoAlign)}"><img src="${escapeHtml(logo)}" alt=""></div>`:""}<div class="questionnaire-title-row"><h1>${escapeHtml(title)}</h1></div>${intro?`<div class="intro">${escapeHtml(intro)}</div>`:""}
     ${showProgress?`<div class="progress"><div style="width:${((state.pageIndex+1)/vm.pages.length)*100}%"></div></div><div class="progress-label">Page ${state.pageIndex+1} sur ${vm.pages.length}</div>`:""}</header>
-    ${periodSelectionHtml(state.periodConfig,state.selectedPeriod,state.fiches,vm.pages)}
-    ${!state.previewMode&&state.periodConfig?.enabled&&!archiveSpace?'<div class="status-info" role="status">Les informations sont conservées au fur et à mesure des enregistrements. Il n’est pas nécessaire de valider le questionnaire : vous pourrez revenir compléter ou corriger la période tant qu’elle est ouverte.</div>':""}
-    ${archiveSpace?"":tocHtml}
-    ${!archiveSpace&&showReturnToc?`<div class="return-toc-wrap"><button type="button" class="btn return-toc" data-return-toc>← Retour au sommaire</button></div>`:""}
-    ${archiveOverview?"":`<h2 style="${escapeHtml(titleStyle(page,themeTitles))}">${richTextHtml(first(page,["Titre","Libelle","Libellé","Nom"],codeOf(page.Page_Code)))}</h2>`}
-    ${(archiveOverview?[]:page.sections).map(s=>{
+    ${tocHtml}
+    ${showReturnToc?`<div class="return-toc-wrap"><button type="button" class="btn return-toc" data-return-toc>← Retour au sommaire</button></div>`:""}
+    <h2 style="${escapeHtml(titleStyle(page,themeTitles))}">${escapeHtml(first(page,["Titre","Libelle","Libellé","Nom"],codeOf(page.Page_Code)))}</h2>
+    ${page.sections.map(s=>{
       const sectionTitle=first(s,["Titre","Libelle","Libellé","Nom"],"");
       const sectionDescription=first(s,["Description","Texte","Introduction","Texte_introduction"],"");
       if(!s.questions.length && !sectionDescription) return "";
-      return `<section class="section" id="section-${escapeHtml(codeOf(s.Section_Code))}">${sectionTitle?`<h2 style="${escapeHtml(titleStyle(s,themeTitles))}">${richTextHtml(sectionTitle)}</h2>`:""}${sectionDescription?`<div class="section-description">${richTextHtml(sectionDescription)}</div>`:""}
-      ${s.questions.map(q=>{const qc=codeOf(q.Question_Code),displayKind=displayBlockKind(q);if(displayKind==="toc")return archiveSpace?"":`<div class="content-toc" data-display-block="${escapeHtml(qc)}">${renderTocHtml(first(q,["Libelle","Libellé","Titre"],""),q)}</div>`;if(displayKind==="description"){const title=first(q,["Libelle","Libellé","Titre"],""),text=personalizedDescriptionText(q,state.answers);return `<div class="content-description" data-display-block="${escapeHtml(qc)}">${title?`<div class="content-description-title" style="${escapeHtml(labelStyle(q))}">${richTextHtml(title)}</div>`:""}${text?`<div class="content-description-text">${richTextHtml(text)}</div>`:""}</div>`;}if(displayKind==="indicators")return renderIndicatorComparison(q);return `<div class="field" data-field="${escapeHtml(qc)}"><label style="${escapeHtml(labelStyle(q))}">${richTextHtml(first(q,["Libelle","Libellé","Titre"],qc))}${isRequiredQuestion(q)?' <span class="required" aria-label="obligatoire">*</span>':""}</label>${q.Aide?`<div class="help">${richTextHtml(q.Aide)}</div>`:""}${renderQuestionControl(q)}${isTrue(state.principalReadOnlyQuestions?.[qc])?`<div class="import-readonly-note">Donnée préremplie en lecture seule</div>`:""}<div class="error" data-error="${escapeHtml(qc)}"></div>${(()=>{const issue=coherenceResult(q,state.answers[qc],state.answers);return issue?.level==="warning"?`<div class="help" role="status">⚠ ${escapeHtml(issue.message)}</div>`:""})()}</div>`}).join("")}
+      return `<section class="section" id="section-${escapeHtml(codeOf(s.Section_Code))}">${sectionTitle?`<h2 style="${escapeHtml(titleStyle(s,themeTitles))}">${escapeHtml(sectionTitle)}</h2>`:""}${sectionDescription?`<div class="section-description">${escapeHtml(sectionDescription)}</div>`:""}
+      ${s.questions.map(q=>{const qc=codeOf(q.Question_Code),displayKind=displayBlockKind(q);if(displayKind==="toc")return `<div class="content-toc" data-display-block="${escapeHtml(qc)}">${renderTocHtml(first(q,["Libelle","Libellé","Titre"],""),q)}</div>`;if(displayKind==="description"){const title=first(q,["Libelle","Libellé","Titre"],""),text=personalizedDescriptionText(q,state.answers);return `<div class="content-description" data-display-block="${escapeHtml(qc)}">${title?`<div class="content-description-title" style="${escapeHtml(labelStyle(q))}">${escapeHtml(title)}</div>`:""}${text?`<div class="content-description-text">${escapeHtml(text).replace(/\n/g,"<br>")}</div>`:""}</div>`;}if(displayKind==="indicators")return renderIndicatorsSafe(q);return `<div class="field" data-field="${escapeHtml(qc)}"><label style="${escapeHtml(labelStyle(q))}">${escapeHtml(first(q,["Libelle","Libellé","Titre"],qc))}${isRequiredQuestion(q)?' <span class="required" aria-label="obligatoire">*</span>':""}</label>${q.Aide?`<div class="help">${escapeHtml(q.Aide)}</div>`:""}${renderQuestionControl(q)}<div class="error" data-error="${escapeHtml(qc)}"></div></div>`}).join("")}
     </section>`;
     }).join("")}
-    ${archiveOverview?`<div class="period-archive-placeholder">Sélectionnez une période dans la liste des archives ci-dessus pour afficher ses fiches.</div>`:(page.repeatableTypes ?? []).filter(type=>ficheTypeVisible(type,state.definition,state.answers)).map(type=>renderRepeatableType(type,state,state.definition,locked)).join("")}
-    ${footer?`<footer class="questionnaire-footer">${richTextHtml(footer)}</footer>`:""}
+    ${(page.repeatableTypes ?? []).map(type=>renderRepeatableType(type,state,state.definition,locked)).join("")}
+    ${footer?`<footer class="questionnaire-footer">${escapeHtml(footer)}</footer>`:""}
     ${!locked?`<div class="fiche-validation-summary" data-page-validation-summary role="alert" hidden></div>`:""}
     ${vm.diagnostics.length?`<div class="diagnostic">Diagnostic : ${vm.diagnostics.map(escapeHtml).join(" · ")}</div>`:""}
   </div>`;
@@ -1824,107 +1035,14 @@ function render() {
     automaticNextLabel=targetLabel?`Retour à ${targetLabel}`:"Retour";
   }
   const nextButtonLabel=customNextLabel||automaticNextLabel;
-  const buttonMode=String(page.Navigation_boutons??"both").trim().toLowerCase();
-  const showPrevButton=!(["next","none"].includes(buttonMode));
-  const showNextButton=!(["previous","none"].includes(buttonMode));
-  const prevDisabled=!canNavigatePrevious(vm)||state.actionFeedbackKind==="busy";
-  const nextDisabled=state.actionFeedbackKind==="busy"||(locked&&state.pageIndex===vm.pages.length-1);
   nav.innerHTML=locked
-    ? `<div class="readonly-nav">${state.validationJustCompleted?`<div class="status-info" role="status">✓ ${richTextHtml(finalValidationMessage(vm.version))}</div>`:""}<div class="status-info">Cette réponse est validée et n’est plus modifiable.</div><div class="respondent-export-actions">${respondentExportButtons()}</div><div>${showPrevButton?`<button class="btn" id="prev"${prevDisabled?" disabled":""}>Précédent</button>`:""}${showNextButton?`<button class="btn btn-primary" id="next"${nextDisabled?" disabled":""}>Suivant</button>`:""}</div></div>`
-    : `${showPrevButton?`<button class="btn" id="prev"${prevDisabled?" disabled":""}>Précédent</button>`:""}${showNextButton?`<button class="btn btn-primary" id="next"${nextDisabled?" disabled":""}>${escapeHtml(nextButtonLabel)}</button>`:""}`;
-  if(locked || (archiveSpace && !archiveOverview && !periodEditable(state.periodConfig,state.selectedPeriod))){
-    // Verrouiller la saisie, pas les boutons de consultation/navigation.
-    root.querySelectorAll("[data-question],[data-matrix-question],[data-clear-question]").forEach(el=>{el.disabled=true;});
-  }
+    ? `<div class="readonly-nav">${state.validationJustCompleted?`<div class="status-info" role="status">✓ ${escapeHtml(finalValidationMessage(vm.version))}</div>`:""}<div class="status-info">Cette réponse est validée et n’est plus modifiable.</div><div class="respondent-export-actions">${respondentExportButtons()}</div><div><button class="btn" id="prev"${state.pageIndex===0?" disabled":""}>Précédent</button><button class="btn btn-primary" id="next"${state.pageIndex===vm.pages.length-1?" disabled":""}>Suivant</button></div></div>`
+    : `<button class="btn" id="prev"${state.pageIndex===0?" disabled":""}>Précédent</button><button class="btn btn-primary" id="next">${escapeHtml(nextButtonLabel)}</button>`;
   if(locked) root.querySelectorAll("input,select,textarea").forEach(el=>{el.disabled=true;});
-  root.querySelectorAll("[data-comparison-toggle]").forEach(el=>el.addEventListener("click",()=>{
-    state.comparison.active=!state.comparison.active;render();
-  }));
-  root.querySelectorAll("[data-comparison-select]").forEach(el=>el.addEventListener("change",e=>{
-    const code=e.currentTarget.dataset.comparisonSelect;
-    const selected=new Set(state.comparison.selected||[]);
-    if(e.currentTarget.checked)selected.add(code);else selected.delete(code);
-    state.comparison.selected=[...selected];
-    if(!selected.has(state.comparison.reference))state.comparison.reference=state.comparison.selected[0]||"";
-    render();
-  }));
-  root.querySelector("[data-comparison-table-totals]")?.addEventListener("change",e=>{
-    if(["auto","always","never"].includes(e.currentTarget.value))state.comparison.tableTotals=e.currentTarget.value;
-    state.comparison.optionsOpen=true;render();
-  });
-  root.querySelector("[data-comparison-reference]")?.addEventListener("change",e=>{
-    state.comparison.reference=e.currentTarget.value;state.comparison.optionsOpen=true;render();
-  });
-  root.querySelectorAll(".comparison-options").forEach(el=>el.addEventListener("toggle",()=>{
-    state.comparison.optionsOpen=el.open;
-  }));
-  root.querySelectorAll("[data-comparison-option]").forEach(el=>el.addEventListener("change",e=>{
-    state.comparison.optionsOpen=true;
-    const option=e.currentTarget.dataset.comparisonOption;
-    if(["showDiff","showPercent","showTrend","showChart","chartTotals"].includes(option))state.comparison[option]=e.currentTarget.checked;
-    if(option==="showTrend"&&state.comparison.showTrend&&!state.comparison.showDiff&&!state.comparison.showPercent)state.comparison.showDiff=true;
-    render();
-  }));
-  root.querySelectorAll('[data-comparison-export]').forEach(button=>button.addEventListener('click',()=>{
-    const kind=button.dataset.comparisonExport;
-    if(kind==='excel')exportComparisonExcel();
-    else if(kind==='pdf')exportComparisonPdf();
-    else if(kind==='png')void exportComparisonPng();
-  }));
-  root.querySelector("[data-comparison-chart-type]")?.addEventListener("change",e=>{state.comparison.chartType=e.currentTarget.value;state.comparison.chartMetric="";render();});
-  root.querySelector("[data-comparison-chart-metric]")?.addEventListener("change",e=>{state.comparison.chartMetric=e.currentTarget.value;render();});
-  root.querySelector("[data-period-select]")?.addEventListener("change",e=>{
-    if(state.ficheEditor||state.subFicheEditor||state.principalDirty){e.target.value=state.selectedPeriod;if(state.principalDirty)showSaveError(new Error("Enregistrez les questions générales avant de changer de période."));return;}
-    state.selectedPeriod=e.target.value;loadPrincipalForSelectedPeriod();render();
-  });
-  // Une fiche archivée consultée en lecture seule ne doit pas bloquer la navigation.
-  // Une fiche réellement modifiable conserve la protection contre l'abandon de saisie.
-  const canLeavePeriodView=()=>closeArchiveEditorForNavigation();
-  const changePeriodView=(next,{home=false}={})=>{
-    if(!canLeavePeriodView())return;
-    if(state.principalDirty){showSaveError(new Error("Enregistrez les questions générales avant de quitter cette période."));render();return;}
-    state.saveError="";
-    state.selectedPeriod=next;
-    loadPrincipalForSelectedPeriod();
-    state.ficheListUi={};
-    // Les cartes d'archives sont sur l'accueil ; les fiches peuvent être sur une autre page.
-    if(next==="__archives__" || home){state.pageIndex=0;state.pageHistory=[];}
-    else if(next==="__historique__" || state.periodConfig?.periods?.some(p=>String(p.Periode_Code)===String(next))){
-      const firstFichePage=vm.pages.findIndex(p=>(p.repeatableTypes??[]).some(type=>(state.fiches[type.code]||[]).some(f=>!f.parentElementId&&periodMatches(state.periodConfig,next,f))));
-      if(firstFichePage>=0){
-        state.pageIndex=firstFichePage;
-        state.pageHistory=[];
-      }
-    }
-    render();
-  };
-  root.querySelectorAll("[data-period-space]").forEach(el=>el.addEventListener("click",()=>{
-    const isArchive=el.dataset.periodSpace==="archives";
-    changePeriodView(isArchive?"__archives__":(state.periodConfig?.defaultPeriod||state.periodConfig?.selectable?.[0]?.Periode_Code||""),{home:!isArchive});
-  }));
-  root.querySelectorAll("[data-period-export]").forEach(el=>el.addEventListener("click",()=>{
-    if(state.ficheEditor||state.subFicheEditor||state.principalDirty){showSaveError(new Error("Enregistrez ou annulez les modifications avant de télécharger les réponses."));return;}
-    const kind=el.dataset.periodExport,scope=el.dataset.exportPeriod||null;
-    if(kind==="excel"||kind==="all-excel")exportPeriodExcel(scope);
-    else exportPeriodPdf(scope);
-  }));
-  root.querySelectorAll("[data-archive-open]").forEach(el=>el.addEventListener("click",()=>changePeriodView(el.dataset.archiveOpen)));
-  root.querySelectorAll("[data-archive-page]").forEach(el=>el.addEventListener("click",()=>{
-    if(!closeArchiveEditorForNavigation())return;
-    const target=Number(el.dataset.archivePage);
-    if(!Number.isInteger(target)||target<0||target>=vm.pages.length)return;
-    state.pageIndex=target;state.pageHistory=[];state.ficheListUi={};render();
-  }));
-  root.querySelector("[data-archive-back]")?.addEventListener("click",()=>changePeriodView("__archives__"));
-  root.querySelector("[data-archive-home]")?.addEventListener("click",()=>{
-    if(!closeArchiveEditorForNavigation())return;
-    changePeriodView(state.periodConfig?.defaultPeriod||state.periodConfig?.selectable?.[0]?.Periode_Code||"",{home:true});
-  });
   root.querySelectorAll("[data-question]").forEach(el=>el.addEventListener("change", onAnswer));
-  root.querySelectorAll("[data-multiselect-details]").forEach(el=>{const key=`${el.dataset.multiselectScope||"p"}:${el.dataset.multiselectDetails}`,panel=el.querySelector(".multi-select-panel");if(el.open&&panel){const y=Number(state.multiSelectScroll?.[key]||0);requestAnimationFrame(()=>requestAnimationFrame(()=>{panel.scrollTop=y}))}el.addEventListener("toggle",()=>{if(el.open){state.openMultiSelect=key;const title=el.querySelector("summary span");if(title)title.textContent="Sélectionner des modalités";return;}if(state.openMultiSelect===key)state.openMultiSelect="";const code=el.dataset.multiselectDetails,scope=el.dataset.multiselectScope||"p";if(scope==="p"){const target=el.querySelector(`[data-question="${CSS.escape(code)}"]`);if(target)renderPreservingInputFocus(target);else render();}else{const target=el.querySelector(`[data-fiche-question="${CSS.escape(code)}"]`);if(target)renderPreservingInputFocus(target);else render();}})});
-  root.querySelectorAll("input[data-question]:not([type=checkbox]):not([type=radio]),textarea[data-question]").forEach(el=>el.addEventListener("input", onAnswer));
+  root.querySelectorAll("[data-multiselect-details]").forEach(el=>{const key=`${el.dataset.multiselectScope||"p"}:${el.dataset.multiselectDetails}`,panel=el.querySelector(".multi-select-panel");if(el.open&&panel){const y=Number(state.multiSelectScroll?.[key]||0);requestAnimationFrame(()=>requestAnimationFrame(()=>{panel.scrollTop=y}))}el.addEventListener("toggle",()=>{if(el.open){state.openMultiSelect=key;return;}if(state.openMultiSelect===key)state.openMultiSelect="";const code=el.dataset.multiselectDetails,scope=el.dataset.multiselectScope||"p";if(scope==="p"){const target=el.querySelector(`[data-question="${CSS.escape(code)}"]`);if(target)renderPreservingInputFocus(target);else render();}else{const target=el.querySelector(`[data-fiche-question="${CSS.escape(code)}"]`);if(target)renderPreservingInputFocus(target);else render();}})});
+  root.querySelectorAll("input[data-question],textarea[data-question]").forEach(el=>el.addEventListener("input", onAnswer));
   root.querySelectorAll("[data-matrix-question]").forEach(el=>{el.addEventListener("change",onMatrixAnswer);if(el.type==="text"||el.type==="number")el.addEventListener("input",onMatrixAnswer);});
-  root.querySelectorAll("[data-clear-matrix-row]").forEach(el=>el.addEventListener("click",clearMatrixRowAnswer));
   updateMatrixTotals(root);
   root.querySelectorAll("[data-clear-question]").forEach(el=>el.addEventListener("click", e=>{
     e.preventDefault();
@@ -1940,19 +1058,8 @@ function render() {
     const targetSection=e.currentTarget.dataset.tocSection||"";const targetIndicator=e.currentTarget.dataset.tocIndicator||"";
     if(!Number.isInteger(targetPage)||targetPage<0||targetPage>=vm.pages.length)return;
     if(targetPage!==state.pageIndex){
-      if(state.ficheEditor||state.subFicheEditor){
-        if(!closeArchiveEditorForNavigation()){
-          if(state.periodConfig?.enabled && state.selectedPeriod && state.periodConfig.periods?.some(p=>String(p.Periode_Code)===String(state.selectedPeriod)))return;
-        }
-      }
-      if(state.periodConfig?.enabled && state.selectedPeriod && closeArchiveEditorForNavigation() &&
-        (state.selectedPeriod==="__historique__" || state.periodConfig.periods?.some(p=>String(p.Periode_Code)===String(state.selectedPeriod) &&
-          String(p.Statut??"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase()==="cloturee" && !periodEditable(state.periodConfig,state.selectedPeriod)))){
-        if(targetPage===0){returnFromReadonlyArchiveHome();return;}
-        navigateToPage(vm,targetPage);render();return;
-      }
-      if(!locked && !state.previewMode){beginActionFeedback(state.principalDirty?"Enregistrement et chargement de la page…":"Chargement de la page…");render();if(!(await savePrincipal())){clearActionFeedback();render();return;}}
-      navigateToPage(vm,targetPage);clearActionFeedback();render();
+      if(!locked && !state.previewMode && !(await savePrincipal()))return;
+      state.pageIndex=targetPage; render();
     }
     if(targetIndicator)requestAnimationFrame(()=>document.getElementById(`indicator-${CSS.escape(targetIndicator)}`)?.scrollIntoView({behavior:"smooth",block:"start"}));
     else if(targetSection)requestAnimationFrame(()=>document.getElementById(`section-${CSS.escape(targetSection)}`)?.scrollIntoView({behavior:"smooth",block:"start"}));
@@ -1960,20 +1067,18 @@ function render() {
   }));
   root.querySelector("[data-validate-toc]")?.addEventListener("click",()=>{if(!locked)finalizeFromToc(vm);});
   root.querySelector("[data-return-toc]")?.addEventListener("click",async()=>{
-    if((state.ficheEditor||state.subFicheEditor) && !closeArchiveEditorForNavigation())return;
-    if(!locked && !state.previewMode){beginActionFeedback(state.principalDirty?"Enregistrement et retour au sommaire…":"Retour au sommaire…");render();if(!(await savePrincipal())){clearActionFeedback();render();return;}}
-    navigateToPage(vm,positionedTocPage);clearActionFeedback();render();
+    if(!locked && !state.previewMode && !(await savePrincipal()))return;
+    state.pageIndex=positionedTocPage;render();
     requestAnimationFrame(()=>root.querySelector(".questionnaire-toc")?.scrollIntoView({behavior:"smooth",block:"start"}));
   });
   root.querySelectorAll("[data-copy-resume]").forEach(el=>el.addEventListener("click",()=>copyResumeLink(false)));
   root.querySelectorAll("[data-export-my-pdf]").forEach(el=>el.addEventListener("click",exportMyPdf));
   root.querySelectorAll("[data-export-my-excel]").forEach(el=>el.addEventListener("click",exportMyExcel));
   root.querySelectorAll("[data-save-quit]").forEach(el=>el.addEventListener("click",()=>saveAndQuit()));
-  root.querySelectorAll("[data-add-fiche]").forEach(el=>el.addEventListener("click",e=>{const typeCode=e.currentTarget.dataset.addFiche;if(!periodCanChangeStructure(state.periodConfig,state.selectedPeriod))return;createDraftFiche(state,typeCode);render();scrollToEditor(`[data-fiche-editor="${CSS.escape(typeCode)}"]`)}));
-  root.querySelectorAll("[data-add-subfiche]").forEach(el=>el.addEventListener("click",e=>{const typeCode=e.currentTarget.dataset.addSubfiche,parentId=parentElementIdFromDataset(e.currentTarget.dataset.parentElement);if(!periodCanChangeStructure(state.periodConfig,state.definition.responseElements.find(x=>String(x.id)===String(parentId))?.Periode_Code))return;state.subFicheEditor={typeCode,index:null,parentElementId:parentElementIdFromDataset(e.currentTarget.dataset.parentElement),answers:{}};render();scrollToEditor(`[data-subfiche-editor="${CSS.escape(typeCode)}"]`)}));
-  root.querySelectorAll("[data-edit-subfiche]").forEach(el=>el.addEventListener("click",e=>{const typeCode=e.currentTarget.dataset.editSubfiche,parentElementId=parentElementIdFromDataset(e.currentTarget.dataset.parentElement),index=Number(e.currentTarget.dataset.subIndex),list=(state.fiches[typeCode]??[]).filter(f=>String(f.parentElementId)===String(parentElementId));state.subFicheEditor={typeCode,index,parentElementId,answers:{...(list[index]?.answers??{})}};render();scrollToEditor("[data-subfiche-editor]")}));
-  root.querySelectorAll("[data-duplicate-subfiche]").forEach(el=>el.addEventListener("click",e=>duplicateRespondentFiche(e.currentTarget.dataset.duplicateSubfiche,Number(e.currentTarget.dataset.subIndex),parentElementIdFromDataset(e.currentTarget.dataset.parentElement))));
-  root.querySelectorAll("[data-delete-subfiche]").forEach(el=>el.addEventListener("click",e=>cancelCurrentSubFiche(e.currentTarget.dataset.deleteSubfiche,parentElementIdFromDataset(e.currentTarget.dataset.parentElement),Number(e.currentTarget.dataset.subIndex))));
+  root.querySelectorAll("[data-add-fiche]").forEach(el=>el.addEventListener("click",e=>{const typeCode=e.currentTarget.dataset.addFiche;createDraftFiche(state,typeCode);render();scrollToEditor(`[data-fiche-editor="${CSS.escape(typeCode)}"]`)}));
+  root.querySelectorAll("[data-add-subfiche]").forEach(el=>el.addEventListener("click",e=>{const typeCode=e.currentTarget.dataset.addSubfiche;state.subFicheEditor={typeCode,index:null,parentElementId:Number(e.currentTarget.dataset.parentElement),answers:{}};render();scrollToEditor(`[data-subfiche-editor="${CSS.escape(typeCode)}"]`)}));
+  root.querySelectorAll("[data-edit-subfiche]").forEach(el=>el.addEventListener("click",e=>{const typeCode=e.currentTarget.dataset.editSubfiche,parentElementId=Number(e.currentTarget.dataset.parentElement),index=Number(e.currentTarget.dataset.subIndex),list=(state.fiches[typeCode]??[]).filter(f=>String(f.parentElementId)===String(parentElementId));state.subFicheEditor={typeCode,index,parentElementId,answers:{...(list[index]?.answers??{})}};render();scrollToEditor("[data-subfiche-editor]")}));
+  root.querySelectorAll("[data-delete-subfiche]").forEach(el=>el.addEventListener("click",e=>cancelCurrentSubFiche(e.currentTarget.dataset.deleteSubfiche,Number(e.currentTarget.dataset.parentElement),Number(e.currentTarget.dataset.subIndex))));
   root.querySelectorAll("[data-add-fiche-floating]").forEach(floating=>{
     const code=floating.dataset.addFicheFloating;
     const normal=root.querySelector(`[data-add-fiche-normal="${CSS.escape(code)}"]`);
@@ -1985,11 +1090,9 @@ function render() {
     const typeCode=e.currentTarget.dataset.editFiche, index=Number(e.currentTarget.dataset.index);
     state.ficheEditor={typeCode,index,answers:{...(state.fiches[typeCode]?.[index]?.answers ?? {})}}; state.subFicheEditor=null; render(); scrollToEditor(`[data-fiche-editor="${CSS.escape(typeCode)}"]`);
   }));
-  root.querySelectorAll("[data-duplicate-fiche]").forEach(el=>el.addEventListener("click",e=>duplicateRespondentFiche(e.currentTarget.dataset.duplicateFiche,Number(e.currentTarget.dataset.index))));
-  root.querySelectorAll("[data-copy-archive-fiche]").forEach(el=>el.addEventListener("click",e=>copyArchivedFicheToPeriod(e.currentTarget.dataset.copyArchiveFiche,Number(e.currentTarget.dataset.index))));
   root.querySelectorAll("[data-delete-fiche]").forEach(el=>el.addEventListener("click",e=>cancelCurrentFiche(e.currentTarget.dataset.deleteFiche,Number(e.currentTarget.dataset.index))));
   root.querySelectorAll("[data-fiche-question]").forEach(el=>el.addEventListener("change",onFicheAnswer));
-  root.querySelectorAll("input[data-fiche-question]:not([type=checkbox]):not([type=radio]),textarea[data-fiche-question]").forEach(el=>el.addEventListener("input",onFicheAnswer));
+  root.querySelectorAll("input[data-fiche-question],textarea[data-fiche-question]").forEach(el=>el.addEventListener("input",onFicheAnswer));
   root.querySelectorAll("[data-clear-fiche-question]").forEach(el=>el.addEventListener("pointerdown",e=>{
     const btn=e.currentTarget, isSub=!!btn.closest("[data-subfiche-editor]");
     const ed=isSub?state.subFicheEditor:state.ficheEditor, code=btn.dataset.clearFicheQuestion||"";
@@ -2015,70 +1118,11 @@ function render() {
   status.querySelector("[data-save-quit]")?.addEventListener("click",()=>saveAndQuit());
   nav.querySelectorAll("[data-export-my-pdf]").forEach(el=>el.addEventListener("click",exportMyPdf));
   nav.querySelectorAll("[data-export-my-excel]").forEach(el=>el.addEventListener("click",exportMyExcel));
-  document.querySelector("#prev")?.addEventListener("click",async()=>{
-    if(state.periodConfig?.enabled && (state.selectedPeriod==="__historique__" || state.periodConfig.periods?.some(p=>String(p.Periode_Code)===String(state.selectedPeriod) && String(p.Statut??"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase()==="cloturee"))){
-      if(!closeArchiveEditorForNavigation())return;
-      navigateToPreviousPage(vm);
-      if(state.pageIndex===0){returnFromReadonlyArchiveHome();return;}
-      render();return;
-    }
-    if(locked||state.previewMode){navigateToPreviousPage(vm);render();return;}
-    beginActionFeedback(state.principalDirty?"Enregistrement et retour à la page précédente…":"Retour à la page précédente…");render();
-    if(await savePrincipal()){navigateToPreviousPage(vm);clearActionFeedback();render();}
-    else{clearActionFeedback();render();}
-  });
-  document.querySelector("#next")?.addEventListener("click",()=>{if(locked){if(state.pageIndex<vm.pages.length-1){navigateToPage(vm,state.pageIndex+1);render();}return;}nextPage(vm,page)});
+  document.querySelector("#prev")?.addEventListener("click",async()=>{if(locked||state.previewMode){state.pageIndex--;render();return;}if(await savePrincipal()){state.pageIndex--;render()}});
+  document.querySelector("#next")?.addEventListener("click",()=>{if(locked){if(state.pageIndex<vm.pages.length-1){state.pageIndex++;render();}return;}nextPage(vm,page)});
 
 }
 
-
-// Updating a manually created multi-choice list must not recreate its open panel.
-// Rebuilding it resets the panel's position (especially with long lists).
-function refreshMultiSelectSummary(target, values) {
-  const details=target?.closest?.('[data-multiselect-details]');
-  if(!details)return;
-  const chosen=new Set((Array.isArray(values)?values:[]).map(String));
-  details.querySelectorAll('input[data-multiselect="1"]').forEach(el=>{el.checked=chosen.has(String(el.value));});
-  const selected=[...details.querySelectorAll('input[data-multiselect="1"]:checked')];
-  const labels=selected.map(el=>el.closest('label')?.querySelector('span')?.textContent?.trim()||el.value);
-  const summary=details.querySelector('summary');
-  const title=summary?.querySelector('span');
-  const count=summary?.querySelector('small');
-  if(title)title.textContent=details.open?"Sélectionner des modalités":(labels.length?labels.join(', '):'— Sélectionner —');
-  if(count)count.textContent=labels.length?`${labels.length} sélection${labels.length>1?'s':''}`:'';
-}
-
-// Keep the selected item visible when a multi-select rerenders because it drives visibility rules.
-function renderPreservingMultiSelectPosition(target) {
-  const details=target?.closest?.("[data-multiselect-details]");
-  const panel=target?.closest?.(".multi-select-panel");
-  if (!details || !panel) { renderPreservingInputFocus(target); return; }
-  const scope=details.dataset.multiselectScope||"p";
-  const code=details.dataset.multiselectDetails;
-  const value=target.value;
-  const before=details.getBoundingClientRect().top;
-  const scroll=panel.scrollTop;
-  const selectedOffset=target.getBoundingClientRect().top-panel.getBoundingClientRect().top;
-  const isSub=Boolean(target.closest("[data-subfiche-editor]"));
-  const key=`${scope}:${code}`;
-  state.multiSelectScroll={...(state.multiSelectScroll||{}),[key]:scroll};
-  state.openMultiSelect=key;
-  render();
-  const container=scope==="f"?(document.querySelector(isSub?"[data-subfiche-editor]":"[data-fiche-editor]")||document):document;
-  const fresh=[...container.querySelectorAll("[data-multiselect-details]")].find(el=>el.dataset.multiselectDetails===code && (el.dataset.multiselectScope||"p")===scope);
-  if(!fresh)return;
-  const freshPanel=fresh.querySelector(".multi-select-panel");
-  if(freshPanel){freshPanel.scrollTop=scroll; freshPanel.style.overflowAnchor="none";}
-  const delta=fresh.getBoundingClientRect().top-before;
-  if(Math.abs(delta)>1)window.scrollBy(0,delta);
-  const checkbox=[...(freshPanel?.querySelectorAll('input[data-multiselect="1"]')||[])].find(el=>el.value===value);
-  checkbox?.focus({preventScroll:true});
-  requestAnimationFrame(()=>{
-    if(freshPanel){freshPanel.scrollTop=scroll;const drift=checkbox?checkbox.getBoundingClientRect().top-freshPanel.getBoundingClientRect().top-selectedOffset:0;if(Math.abs(drift)>1)freshPanel.scrollTop+=drift;}
-    const adjustment=fresh.getBoundingClientRect().top-before;
-    if(Math.abs(adjustment)>1)window.scrollBy(0,adjustment);
-  });
-}
 
 function renderPreservingInputFocus(target) {
   const questionCode=target?.dataset?.ficheQuestion ?? target?.dataset?.question;
@@ -2173,12 +1217,9 @@ function onFicheAnswer(e) {
   const combined={...state.answers,...(state.ficheEditor?.answers??{}),...editor.answers};
   sanitizeDependentAnswers(state.definition,combined);
   for (const key of Object.keys(editor.answers)) editor.answers[key]=combined[key] ?? "";
-  for(const target of state.definition.questions||[]){let cfg;try{cfg=JSON.parse(String(target.Controle_coherence_JSON||"{}"))}catch{continue}if(!cfg?.enabled||cfg.source!==code||cfg.level!=="warning")continue;const targetCode=codeOf(target.Question_Code),node=document.querySelector(`[data-error="${CSS.escape(targetCode)}"]`);if(node){const currentIssue=coherenceResult(target,state.answers[targetCode],state.answers);node.textContent=currentIssue?.message||"";node.dataset.coherenceLevel=currentIssue?.level||"";}}
   const drivesFilter=(state.definition.choiceFilters ?? []).some(f=>String(f.Source ?? "Question")==="Question" && resolveRefCode(f.Question_source_Code,state.definition.questions,"Question_Code")===code);
   const isMultiSelect=e.target.dataset.multiselect==="1";
-  const needsRender=e.target.type==="radio" || (e.target.type==="checkbox"&&!isMultiSelect) || state.definition.rules.some(r=>codeOf(r.Question_source_Code)===code) || drivesFilter;
-  if(isMultiSelect){if(needsRender)renderPreservingMultiSelectPosition(e.target);else refreshMultiSelectSummary(e.target,editor.answers[code]);}
-  else if(needsRender)renderPreservingInputFocus(e.target);
+  if (e.target.type==="radio" || (e.target.type==="checkbox"&&!isMultiSelect) || state.definition.rules.some(r=>codeOf(r.Question_source_Code)===code) || drivesFilter) renderPreservingInputFocus(e.target);
 }
 export function collectFicheAnswers(root, currentAnswers={}) {
   const answers={...currentAnswers};
@@ -2225,34 +1266,12 @@ async function saveCurrentFiche() {
     firstInvalid?.querySelector?.("input,select,textarea")?.focus?.({preventScroll:true});
     return;
   }
-  const keepOpenForSubFiches=(type.children??[]).length>0;
-  const savedIndex=state.ficheEditor.index;
-  const savedAnswers={...state.ficheEditor.answers};
-  if(state.previewMode){
-    const saved=saveDraftFiche(state);
-    if(keepOpenForSubFiches && saved){
-      const list=state.fiches[type.code]??[];
-      const index=savedIndex==null?list.indexOf(saved):savedIndex;
-      state.ficheEditor={typeCode:type.code,index,answers:{...(list[index]?.answers??savedAnswers)}};
-    }
-    render();
-    if(keepOpenForSubFiches) scrollToEditor(`[data-fiche-editor="${CSS.escape(type.code)}"] .subfiches`);
-    return;
-  }
+  if(state.previewMode){saveDraftFiche(state);render();return;}
   try {
-    beginActionFeedback("Enregistrement de la fiche…");state.saving=true; render();
-    const beforeCount=(state.fiches[type.code]??[]).length;
+    state.saving=true; render();
     await persistFiche(type,state.ficheEditor);
-    if(keepOpenForSubFiches){
-      const list=state.fiches[type.code]??[];
-      const index=savedIndex==null?Math.min(beforeCount,list.length-1):savedIndex;
-      state.ficheEditor={typeCode:type.code,index,answers:{...(list[index]?.answers??savedAnswers)}};
-    }else{
-      state.ficheEditor=null;
-    }
-    state.saving=false; showActionSuccess("Fiche enregistrée");
-    if(keepOpenForSubFiches) scrollToEditor(`[data-fiche-editor="${CSS.escape(type.code)}"] .subfiches`);
-  } catch(e) { state.saving=false; clearActionFeedback();showSaveError(e); render(); }
+    state.ficheEditor=null; state.saving=false; render();
+  } catch(e) { state.saving=false; showSaveError(e); render(); }
 }
 
 async function saveCurrentSubFiche() {
@@ -2265,7 +1284,6 @@ async function saveCurrentSubFiche() {
   const type=findRepeatableType(page?.repeatableTypes ?? [],editor.typeCode);
   if (!type) return;
   const parentAnswers=state.ficheEditor?.answers ?? {};
-  if(!ficheTypeVisible(type,state.definition,{...state.answers,...parentAnswers})) {showSaveError(new Error("Cette sous-fiche est actuellement masquée par sa condition d’affichage."));return;}
   const errors=validateFiche(type,state.definition,editor.answers,{...state.answers,...parentAnswers});
   root?.querySelectorAll("[data-fiche-field]").forEach(x=>x.classList.remove("invalid"));
   root?.querySelectorAll("[data-fiche-error]").forEach(x=>x.textContent="");
@@ -2289,39 +1307,14 @@ async function saveCurrentSubFiche() {
     state.subFicheEditor=null;render();return;
   }
   try {
-    beginActionFeedback("Enregistrement de la sous-fiche…");state.saving=true; render();
+    state.saving=true; render();
     await persistFiche(type,editor);
-    state.subFicheEditor=null; state.saving=false; showActionSuccess("Sous-fiche enregistrée"); scrollToEditor(`[data-subfiche-group="${CSS.escape(editor.typeCode)}"]`);
-  } catch(e) { state.saving=false; clearActionFeedback();showSaveError(e); render(); }
-}
-
-function clearMatrixRowAnswer(e){
-  e.preventDefault();
-  const btn=e.currentTarget, qc=btn.dataset.clearMatrixQuestion, rc=btn.dataset.clearMatrixRow;
-  if(!qc||!rc)return;
-  const q=(state.definition?.questions??[]).find(x=>codeOf(x.Question_Code)===qc);
-  if(matrixKind(q)!=="radio"||isTrue(q.Lecture_seule)||responseIsLocked())return;
-  const isFiche=btn.dataset.clearMatrixFiche==="1";
-  const editor=isFiche?(btn.closest("[data-subfiche-editor]")?state.subFicheEditor:state.ficheEditor):null;
-  if(isFiche&&!editor)return;
-  if(!isFiche&&isTrue(state.principalReadOnlyQuestions?.[qc]))return;
-  const row=btn.closest("tr");
-  const radios=[...(row?.querySelectorAll('input[type="radio"][data-matrix-question]')??[])];
-  if(!radios.length||radios.every(r=>r.disabled))return;
-  const answers=isFiche?editor.answers:state.answers;
-  answers[qc]??={};
-  answers[qc][rc]="";
-  radios.filter(r=>!r.disabled).forEach(r=>{r.checked=false;});
-  if(!isFiche)state.principalDirty=true;
-  // L'effacement d'une ligne utilisée dans une condition doit aussi masquer
-  // immédiatement les questions dépendantes.
-  const usedInCondition=(state.definition?.rules??[]).some(r=>codeOf(r.Question_source_Code)===rc);
-  if(usedInCondition)render();
+    state.subFicheEditor=null; state.saving=false; render(); scrollToEditor(`[data-subfiche-group="${CSS.escape(editor.typeCode)}"]`);
+  } catch(e) { state.saving=false; showSaveError(e); render(); }
 }
 
 function onMatrixAnswer(e){
   const el=e.target,qc=el.dataset.matrixQuestion,rc=el.dataset.matrixRow,cc=el.dataset.matrixCol;if(!qc||!rc||!cc)return;
-  const configured=(state.definition.questions??[]).find(q=>codeOf(q.Question_Code)===qc);if(configured&&columnIsProtected(configured,cc))return;
   if(!el.dataset.matrixFiche)state.principalDirty=true;
   const target=el.dataset.matrixFiche?(el.closest("[data-subfiche-editor]")?state.subFicheEditor:state.ficheEditor):null;
   const answers=target?target.answers:state.answers; answers[qc]??={};
@@ -2329,20 +1322,12 @@ function onMatrixAnswer(e){
   if(kind==="radio")answers[qc][rc]=el.checked?cc:"";
   else if(kind==="checkbox"){let arr=Array.isArray(answers[qc][rc])?[...answers[qc][rc]].map(String):[];if(el.checked){if(el.dataset.exclusive==="1")arr=[cc];else{arr=arr.filter(v=>{const x=el.closest('[data-matrix]')?.querySelector(`[data-matrix-row="${CSS.escape(rc)}"][data-matrix-col="${CSS.escape(v)}"]`);return x?.dataset.exclusive!=="1"});if(!arr.includes(cc))arr.push(cc);}}else arr=arr.filter(v=>v!==cc);answers[qc][rc]=arr; if(el.checked&&el.dataset.exclusive==="1"){el.closest('tr')?.querySelectorAll('input[type="checkbox"]').forEach(x=>{if(x!==el)x.checked=false;});}else if(el.checked){el.closest('tr')?.querySelectorAll('input[type="checkbox"][data-exclusive="1"]').forEach(x=>x.checked=false);}}
   else {answers[qc][rc]??={};answers[qc][rc][cc]=el.value;updateMatrixTotals(el.closest('[data-matrix]')??document);}
-  // Une ligne de matrice peut être utilisée comme source de condition.
-  // Sans nouveau rendu, une question masquée ne devient jamais visible.
-  // Pour les saisies texte/nombre, on attend l'événement change afin de ne pas
-  // détruire le champ actif à chaque frappe.
-  const drivesCondition=(state.definition?.rules??[]).some(r=>codeOf(r.Question_source_Code)===rc);
-  if(drivesCondition && (e.type==='change' || ['radio','checkbox'].includes(kind))) render();
 }
 
 function collectPrincipalMatrixAnswers(root=document, answers=state.answers){
   root.querySelectorAll('[data-matrix-question]:not([data-matrix-fiche="1"])').forEach(el=>{
     const qc=el.dataset.matrixQuestion, rc=el.dataset.matrixRow, cc=el.dataset.matrixCol;
     if(!qc||!rc||!cc) return;
-    const currentQuestion=(state.definition.questions??[]).find(q=>codeOf(q.Question_Code)===qc);
-    if(currentQuestion&&columnIsProtected(currentQuestion,cc))return;
     answers[qc]??={};
     const q=(state.definition.questions??[]).find(x=>codeOf(x.Question_Code)===qc);
     const kind=matrixKind(q);
@@ -2372,27 +1357,19 @@ function onAnswer(e) {
     state.answers[code]=selected;
   } else state.answers[code]=e.target.value;
   sanitizeDependentAnswers(state.definition,state.answers);
-  const current=(state.definition.questions||[]).find(q=>String(codeOf(q.Question_Code))===String(code));
-  const issue=current?coherenceResult(current,state.answers[code],state.answers):null;
-  const msgNode=document.querySelector(`[data-error="${CSS.escape(code)}"]`);
-  if(msgNode){msgNode.textContent=issue?.message||"";msgNode.dataset.coherenceLevel=issue?.level||"";}
   const drivesFilter=(state.definition.choiceFilters ?? []).some(f=>String(f.Source ?? "Question")==="Question" && resolveRefCode(f.Question_source_Code,state.definition.questions,"Question_Code")===code);
   const drivesDataTable=(state.definition.questions ?? []).some(q=>isDataTableQuestion(q)&&String(q.TD_Mode||"all")==="personalized"&&String(q.TD_Context_Source||"campaign")==="question"&&String(q.TD_Context_Question||"")===String(code));
   const isMultiSelect=e.target.dataset.multiselect==="1";
-  // Actualiser les badges du sommaire dès qu'une réponse est validée par le contrôle.
-  // Sur un champ texte, éviter le rerender à chaque frappe (événement « input »).
-  const drivesCompletionBadge=e.type==="change"&&hasCompletionBadges(state.definition);
-  const needsRender=e.target.type==="radio" || (e.target.type==="checkbox"&&!isMultiSelect) || state.definition.rules.some(r=>codeOf(r.Question_source_Code)===code) || drivesFilter || drivesDataTable || drivesCompletionBadge;
-  if(isMultiSelect){if(needsRender)renderPreservingMultiSelectPosition(e.target);else refreshMultiSelectSummary(e.target,state.answers[code]);}
-  else if(needsRender)renderPreservingInputFocus(e.target);
+  if (e.target.type==="radio" || (e.target.type==="checkbox"&&!isMultiSelect) || state.definition.rules.some(r=>codeOf(r.Question_source_Code)===code) || drivesFilter || drivesDataTable) renderPreservingInputFocus(e.target);
 }
 
-export function validateVisiblePage(page, answers={},definition=state.definition??{}) {
+export function validateVisiblePage(page, answers={}) {
   const errors={};
   for (const section of page.sections) for (const q of section.questions) {
     if(isDisplayBlock(q)) continue;
     const code=codeOf(q.Question_Code);
-    const error=validateConfiguredQuestion(q,answers[code],definition,answers); if(error)errors[code]=error;
+    if(matrixKind(q)){const mx=matrixErrors(q,answers);if(mx.length)errors[code]=mx.join(" ");}
+    else {const error=validateQuestion(q,answers[code],true); if (error) errors[code]=error;}
   }
   return errors;
 }
@@ -2400,39 +1377,19 @@ export function validateVisiblePage(page, answers={},definition=state.definition
 async function finalizeFromToc(vm) {
   state.statusMessage="";
   if(state.ficheEditor||state.subFicheEditor){showSaveError(new Error("Enregistrez ou annulez la fiche en cours avant de valider le questionnaire."));return;}
-  if(!state.previewMode){beginActionFeedback(state.principalDirty?"Enregistrement avant validation…":"Préparation de la validation…");render();if(!await savePrincipal()){clearActionFeedback();render();return;}}
-  if(globalValidationForbidden()){
-    clearActionFeedback();state.statusMessage="✓ Vos réponses enregistrées sont conservées pour cette période. Aucune validation supplémentaire n’est nécessaire. Vous pourrez revenir les modifier tant que la période reste ouverte.";render();return;
-  }
-  const allErrors=validateWholeResponse(state.definition,vm,state.answers,fichesForCurrentPeriod(),validateQuestion,visibleFicheQuestions,ficheTypeVisible);
-  if(Object.keys(allErrors.principal).length || Object.keys(allErrors.fiches).length){clearActionFeedback();showSaveError(new Error("Le questionnaire contient encore des réponses obligatoires à compléter."));return;}
+  if(!state.previewMode && !await savePrincipal()) return;
+  const allErrors=validateWholeResponse(state.definition,vm,state.answers,state.fiches,validateQuestion,visibleFicheQuestions);
+  if(Object.keys(allErrors.principal).length || Object.keys(allErrors.fiches).length){showSaveError(new Error("Le questionnaire contient encore des réponses obligatoires à compléter."));return;}
   if(state.previewMode){state.saveError="";state.statusMessage="Aperçu : le questionnaire peut être validé — aucune réponse n’a été enregistrée.";render();return;}
-  try { beginActionFeedback("Validation du questionnaire…");state.saving=true; render(); await finalizeResponse(); state.saving=false; clearActionFeedback();state.saveError=""; state.validationJustCompleted=true; state.statusMessage=finalValidationMessage(state.definition?.version); render(); showValidationFeedback(); }
-  catch(e){state.saving=false;clearActionFeedback();showSaveError(e);render();}
+  try { state.saving=true; render(); await finalizeResponse(); state.saving=false; state.saveError=""; state.validationJustCompleted=true; state.statusMessage=finalValidationMessage(state.definition?.version); render(); showValidationFeedback(); }
+  catch(e){state.saving=false;showSaveError(e);render();}
 }
 
 async function nextPage(vm,page) {
   state.statusMessage="";
-  // En lecture seule, « Accueil » doit fonctionner même si la fiche est affichée.
-  // Les archives ouvertes à la modification conservent le contrôle habituel.
-  if(state.periodConfig?.enabled && state.selectedPeriod &&
-    (state.selectedPeriod==="__historique__" || state.periodConfig.periods?.some(p=>
-      String(p.Periode_Code)===String(state.selectedPeriod) &&
-      String(p.Statut??"").normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase()==="cloturee"))){
-    if(!closeArchiveEditorForNavigation())return;
-    const navMode=String(page.Navigation_apres||"").trim();
-    const targetRaw=codeOf(page.Page_cible_Code);
-    const targetIndex=navMode==="retour_page"?vm.pages.findIndex(p=>String(p.id)===String(targetRaw)||String(codeOf(p.Page_Code))===String(targetRaw)):-1;
-    if(targetIndex===0 || (navMode!=="retour_page" && state.pageIndex===vm.pages.length-1)){
-      returnFromReadonlyArchiveHome();return;
-    }
-    if(targetIndex>0){navigateToPage(vm,targetIndex);render();return;}
-    if(state.pageIndex<vm.pages.length-1){navigateToPage(vm,state.pageIndex+1);render();return;}
-    returnFromReadonlyArchiveHome();return;
-  }
   if(state.ficheEditor||state.subFicheEditor){showSaveError(new Error("Enregistrez ou annulez la fiche en cours avant de continuer."));return;}
   const errors=validateVisiblePage(page,state.answers);
-  const ficheErrors=validateFicheCounts(page.repeatableTypes ?? [],state.fiches,state.definition,state.answers);
+  const ficheErrors=validateFicheCounts(page.repeatableTypes ?? [],state.fiches);
   document.querySelectorAll(".field").forEach(x=>x.classList.remove("invalid"));
   document.querySelectorAll("[data-error]").forEach(x=>x.textContent="");
   for (const [code,msg] of Object.entries(errors)) {
@@ -2454,27 +1411,21 @@ async function nextPage(vm,page) {
     firstInvalid?.scrollIntoView?.({behavior:"smooth",block:"center"});
     return;
   }
-  if(!state.previewMode){
-    beginActionFeedback(state.principalDirty?"Enregistrement et chargement de la page…":"Chargement de la page…");render();
-    if(!await savePrincipal()){clearActionFeedback();render();return;}
-  }
+  if (!state.previewMode && !await savePrincipal()) return;
   const navMode=String(page.Navigation_apres||"").trim();
   if(navMode==="retour_page"){
     const targetRaw=codeOf(page.Page_cible_Code);
     const targetIndex=vm.pages.findIndex(p=>String(p.id)===String(targetRaw)||String(codeOf(p.Page_Code))===String(targetRaw));
-    if(targetIndex<0){clearActionFeedback();showSaveError(new Error("La page cible configurée n’est pas visible actuellement."));return;}
-    navigateToPage(vm,targetIndex);state.saveError="";clearActionFeedback();render();return;
+    if(targetIndex<0){showSaveError(new Error("La page cible configurée n’est pas visible actuellement."));return;}
+    state.pageIndex=targetIndex;state.saveError="";render();return;
   }
   const mustFinalize=navMode==="validation_finale" || state.pageIndex>=vm.pages.length-1;
-  if(!mustFinalize){navigateToPage(vm,state.pageIndex+1);clearActionFeedback();render();return;}
-  if(globalValidationForbidden()){
-    clearActionFeedback();state.statusMessage="✓ Vos réponses enregistrées sont conservées pour cette période. Vous pouvez revenir les compléter tant que la période reste ouverte.";render();return;
-  }
-  const allErrors=validateWholeResponse(state.definition,vm,state.answers,fichesForCurrentPeriod(),validateQuestion,visibleFicheQuestions,ficheTypeVisible);
-  if(Object.keys(allErrors.principal).length || Object.keys(allErrors.fiches).length){clearActionFeedback();showSaveError(new Error("Le questionnaire contient encore des réponses obligatoires à compléter."));return;}
-  if(state.previewMode){clearActionFeedback();state.saveError="";state.statusMessage="Fin de l’aperçu — aucune réponse n’a été enregistrée.";render();return;}
-  try { beginActionFeedback("Validation du questionnaire…");state.saving=true; render(); await finalizeResponse(); state.saving=false; clearActionFeedback();state.saveError=""; state.validationJustCompleted=true; state.statusMessage=finalValidationMessage(state.definition?.version); render(); showValidationFeedback(); }
-  catch(e){state.saving=false;clearActionFeedback();showSaveError(e);render();}
+  if(!mustFinalize){state.pageIndex++;render();return;}
+  const allErrors=validateWholeResponse(state.definition,vm,state.answers,state.fiches,validateQuestion,visibleFicheQuestions);
+  if(Object.keys(allErrors.principal).length || Object.keys(allErrors.fiches).length){showSaveError(new Error("Le questionnaire contient encore des réponses obligatoires à compléter."));return;}
+  if(state.previewMode){state.saveError="";state.statusMessage="Fin de l’aperçu — aucune réponse n’a été enregistrée.";render();return;}
+  try { state.saving=true; render(); await finalizeResponse(); state.saving=false; state.saveError=""; state.validationJustCompleted=true; state.statusMessage=finalValidationMessage(state.definition?.version); render(); showValidationFeedback(); }
+  catch(e){state.saving=false;showSaveError(e);render();}
 }
 
 
@@ -2488,25 +1439,17 @@ function requestedParam(name){
   }
   return "";
 }
-function resumeStorage(){try{return globalThis.sessionStorage}catch{return null}}
 function pendingUniqueResumeToken(){
-  const issued=getIssuedResume(resumeStorage());
-  const access=requestedParam("Acces_");
-  // Un jeton préparé pour une autre campagne ne doit pas servir de reprise.
-  return issued && (!access || issued.access===access) ? issued.token : "";
+  try{return String(sessionStorage.getItem("gristionnaire.pendingUniqueResume")||"").trim()}catch{return ""}
 }
-function setPendingUniqueResumeToken(token,access=""){
-  const storage=resumeStorage();
-  if(!token){clearIssuedResume(storage);return true;}
-  return issueResume(storage,String(token),String(access));
+function setPendingUniqueResumeToken(token){
+  try{if(token)sessionStorage.setItem("gristionnaire.pendingUniqueResume",String(token));else sessionStorage.removeItem("gristionnaire.pendingUniqueResume")}catch{}
 }
 function requestedResumeToken(){return requestedParam("Reprise_")||requestedParam("Reprise")||pendingUniqueResumeToken()}
 function accessibleResponse(def){
   const rows=(def.responses??[]).filter(r=>!isTrue(r.Supprime_logiquement));
   const resume=requestedResumeToken();
-  // Une reprise explicite est une identité : ne jamais se rabattre sur une autre
-  // réponse visible à cause d'un compte Grist connecté ou de sa session.
-  if(resume)return findResponseByResumeToken(rows,resume);
+  if(resume){const match=findResponseByResumeToken(rows,resume);if(match)return match;}
   const requested=requestedParam("Reponse_");
   if(requested){const match=rows.find(r=>String(r.id)===requested||String(codeOf(r.Reponse_Code))===requested);if(match)return match;}
   // Acces_ n’est pas toujours exposé à l’iframe du widget Grist (notamment
@@ -2537,12 +1480,8 @@ function accessibleResponse(def){
 }
 function resumeNotice(){
   if(!state.response?.Jeton_reprise)return "";
-  // Le lien personnalisé permet de retrouver directement la réponse : aucune action de reprise nécessaire.
-  let campaign;try{campaign=selectedCampaign()}catch{return ""}
-  if(!isUniqueLinkCampaign(campaign))return "";
-  // Le bouton de copie est déjà affiché une seule fois dans la barre d'outils.
-  if(responseIsLocked())return `<div class="resume-notice"><strong>Votre réponse est validée et enregistrée.</strong></div>`;
-  return `<div class="resume-notice"><strong>Votre réponse est enregistrée.</strong><p>Conservez votre lien de reprise personnel pour revenir sur vos réponses. Utilisez le bouton « Copier mon lien de reprise » en haut du questionnaire.</p></div>`;
+  if(responseIsLocked()) return `<div class="resume-notice"><strong>Votre réponse est validée et enregistrée</strong><p>Votre questionnaire a bien été transmis. Vous pouvez conserver ce lien pour consulter votre réponse ultérieurement.</p><div class="resume-actions"><button type="button" class="btn btn-small" data-copy-resume>Copier mon lien de consultation</button></div></div>`;
+  return `<div class="resume-notice"><strong>Votre réponse est enregistrée</strong><p>Conservez votre lien personnel pour reprendre ce questionnaire plus tard, y compris depuis un autre navigateur.</p><div class="resume-actions"><button type="button" class="btn btn-small" data-copy-resume>Copier mon lien de reprise</button><button type="button" class="btn btn-small" data-save-quit${(state.ficheEditor||state.subFicheEditor)?' disabled title="Enregistrez d’abord la fiche en cours"':''}>Enregistrer</button></div></div>`;
 }
 export function campaignResumeBaseUrl(campaign, referrer="") {
   const configured=String(campaign?.URL_reprise ?? campaign?.Url_reprise ?? campaign?.URL_page_Grist ?? "").trim();
@@ -2575,17 +1514,15 @@ async function copyResumeLink(afterSave=false){
 }
 async function saveAndQuit(){
   if(state.ficheEditor||state.subFicheEditor){showSaveError(new Error("Enregistrez ou annulez la fiche en cours avant d’enregistrer."));return;}
-  beginActionFeedback("Enregistrement du questionnaire…");render();
-  if(await savePrincipal()){showActionSuccess("Questionnaire enregistré");temporaryButtonFeedback("[data-save-quit]","✓ Réponse enregistrée");}
-  else{clearActionFeedback();render();}
+  if(await savePrincipal()){render();temporaryButtonFeedback("[data-save-quit]","✓ Réponse enregistrée");}
 }
 function uniqueCode(prefix){return `${prefix}_${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}_${Math.random().toString(36).slice(2)}`}`;}
 function rowIdByCode(rows,col,code){return (rows??[]).find(r=>codeOf(r[col])===codeOf(code))?.id ?? null;}
 async function refreshPersistenceRows(){for(const [key,table] of [["responses","REPONSES"],["responseElements","ELEMENTS_REPONSE"],["responseValues","VALEURS_REPONSE"],["responseSelections","SELECTIONS_REPONSE"]]) state.definition[key]=rowsFromTable(await grist.docApi.fetchTable(table));}
 function creationAclKey(){return selectedCampaign().Jeton_acces ?? "";}
-function selectedCampaign(){const cs=state.definition.campaigns??[]; /* The URL access token is authoritative for personalized links; ACL still controls which rows are readable. */ const access=requestedParam("Acces_");let c=null;if(access)c=cs.find(x=>String(x.Jeton_acces??"").trim()===access)||null;const requested=requestedParam("Campagne_");if(!c&&requested)c=cs.find(x=>String(x.id)===requested||String(codeOf(x.Campagne_Code))===requested)||null;const candidate=state.selectedRecord?.Campagne_Code;if(!c&&candidate!=null){const raw=codeOf(candidate);c=cs.find(x=>String(x.id)===raw||codeOf(x.Campagne_Code)===raw)||null;}if(!c&&cs.length===1)c=cs[0];if(!c)throw new Error("Impossible d’identifier la campagne de réponse. Sélectionnez une campagne unique pour ce questionnaire.");const gate=campaignAccessState(c);if(!gate.allowed&&!state.previewMode)throw new Error(gate.message);return c;}
+function selectedCampaign(){const cs=state.definition.campaigns??[]; /* The URL access token is authoritative for personalized links; ACL still controls which rows are readable. */ const access=requestedParam("Acces_");if(access){const c=cs.find(x=>String(x.Jeton_acces??"").trim()===access);if(c)return c;}const requested=requestedParam("Campagne_");if(requested){const c=cs.find(x=>String(x.id)===requested||String(codeOf(x.Campagne_Code))===requested);if(c)return c;}const candidate=state.selectedRecord?.Campagne_Code;if(candidate!=null){const raw=codeOf(candidate);const c=cs.find(x=>String(x.id)===raw||codeOf(x.Campagne_Code)===raw);if(c)return c;}if(cs.length===1)return cs[0];throw new Error("Impossible d’identifier la campagne de réponse. Sélectionnez une campagne unique pour ce questionnaire.");}
 async function ensureResponse(){
-  if(state.response&&state.principalElement && (principalPeriodScope()===null || String(state.principalElement.Periode_Code??"")===principalPeriodScope()))return;
+  if(state.response&&state.principalElement)return;
   const campaign=selectedCampaign(), vc=state.definition.version.id;
   /* Re-read persistence immediately before creation. With a personalized access link,
      the access token is the collective response key: reuse an existing readable
@@ -2596,32 +1533,17 @@ async function ensureResponse(){
     if(existing) state.response=existing;
   }
   if(!state.response){
-    const unique=isUniqueLinkCampaign(campaign), resume=unique?requestedResumeToken():"";
-    if(unique){
-      // Une reprise inconnue n'est PAS une demande de création de réponse.
-      // Seul le jeton privé émis dans cette session pour un nouveau répondant
-      // permet une création unique. Le marquer AVANT l'écriture protège aussi
-      // des erreurs réseau ambiguës et des doublons après actualisation.
-      const issued=getIssuedResume(resumeStorage());
-      if(!canCreateFromUniqueLink({issued,access:campaign.Jeton_acces,resume}))throw new Error(unavailableResumeMessage);
-      if(!claimResumeCreation(resumeStorage(),campaign.Jeton_acces,resume))throw new Error(unavailableResumeMessage);
-    }
     const code=uniqueCode("REP");
-    const now=Date.now()/1000,fields={Reponse_Code:code,Campagne_Code:campaign.id,Version_Code:vc,Statut:"Brouillon",Revision:1,Supprime_logiquement:false,Jeton_reprise:resume||generateResumeToken(),Jeton_acces_ACL:campaign.Jeton_acces,Date_creation:now,Date_modification:now};
+    const now=Date.now()/1000,fields={Reponse_Code:code,Campagne_Code:campaign.id,Version_Code:vc,Statut:"Brouillon",Revision:1,Supprime_logiquement:false,Jeton_reprise:(isUniqueLinkCampaign(campaign)?requestedResumeToken():"")||generateResumeToken(),Jeton_acces_ACL:campaign.Jeton_acces,Date_creation:now,Date_modification:now};
     await grist.docApi.applyUserActions([["AddRecord","REPONSES",null,fields]]);
     await refreshPersistenceRows();
     state.response=state.definition.responses.find(r=>codeOf(r.Reponse_Code)===codeOf(code))??null;
-    if(!state.response)throw new Error(unreadableCreationMessage);
-    if(unique)setPendingUniqueResumeToken("");
+    if(state.response && isUniqueLinkCampaign(campaign))setPendingUniqueResumeToken("");
   }
-  const scope=principalPeriodScope();
-  if(scope==="__aucune_periode__"|| (scope!==null && scope!=="" && !periodEditable(state.periodConfig,scope))){
-    throw new Error("Sélectionnez une période autorisée avant d'enregistrer les questions générales.");
-  }
-  let principal=state.definition.responseElements.find(e=>String(e.Reponse_Code)===String(state.response.id)&&String(e.Type_element??"").toLowerCase()==="principal"&&!isTrue(e.Supprime_logiquement) && (scope===null? !String(e.Periode_Code??""):String(e.Periode_Code??"")===scope));
+  if(!state.response)throw new Error("La réponse a été créée mais n’est pas relisible dans cette session Grist.");
+  let principal=state.definition.responseElements.find(e=>String(e.Reponse_Code)===String(state.response.id)&&String(e.Type_element??"").toLowerCase()==="principal"&&!isTrue(e.Supprime_logiquement));
   if(!principal){
     const ec=uniqueCode("ELT"),fields={Element_Code:ec,Reponse_Code:state.response.id,Type_element:"Principal",Statut:"Brouillon",Ordre:0,Revision:1,Supprime_logiquement:false,Cle_creation_ACL:creationAclKey()};
-    if(scope)fields.Periode_Code=scope;
     await grist.docApi.applyUserActions([["AddRecord","ELEMENTS_REPONSE",null,fields]]);
     await refreshPersistenceRows();
     principal=state.definition.responseElements.find(e=>codeOf(e.Element_Code)===codeOf(ec))??null;
@@ -2647,19 +1569,14 @@ async function writeMatrixAnswer(element,q,answers){
   for(const r of rows){const rc=codeOf(r.Question_Code),rv=data[rc];
     if(kind==="radio"||kind==="checkbox"){
       let valueRow=existing.find(v=>String(v.Question_Code)===String(r.id)&&!v.ColonneMatrice_Code);if(!valueRow){await grist.docApi.applyUserActions([["AddRecord","VALEURS_REPONSE",null,{Valeur_Code:uniqueCode("VAL"),Cle_creation_ACL:creationAclKey(),Element_Code:element.id,Question_Code:r.id,Valeur_texte:null}]]);await refreshPersistenceRows();valueRow=state.definition.responseValues.find(v=>String(v.Element_Code)===String(element.id)&&String(v.Question_Code)===String(r.id)&&!v.ColonneMatrice_Code);}if(!valueRow)continue;
-      const previous=(state.definition.responseSelections??[]).filter(x=>String(x.Valeur_Code)===String(valueRow.id));
-      const protectedCodes=new Set(cols.filter(c=>c.hidden||c.readOnly).map(c=>String(c.code)));
-      const previousProtected=previous.filter(x=>{const col=cols.find(c=>String(c.id)===String(x.Choix_Code));return col&&protectedCodes.has(String(col.code))});
-      for(const x of previous){if(!previousProtected.includes(x))actions.push(["RemoveRecord","SELECTIONS_REPONSE",x.id]);}
-      let selected=kind==="checkbox"?(Array.isArray(rv)?rv:[]):(rv?[rv]:[]);
-      selected=selected.filter(code=>!protectedCodes.has(String(code)));
-      if(kind==="radio"&&previousProtected.length)selected=[];
+      for(const x of (state.definition.responseSelections??[]).filter(x=>String(x.Valeur_Code)===String(valueRow.id)))actions.push(["RemoveRecord","SELECTIONS_REPONSE",x.id]);
+      const selected=kind==="checkbox"?(Array.isArray(rv)?rv:[]):(rv?[rv]:[]);
       // Pour une matrice radio, conserver aussi le code technique dans VALEURS_REPONSE.
       // SELECTIONS_REPONSE reste la représentation relationnelle principale ; Valeur_texte
       // permet une réhydratation fiable après sauvegarde et reste vide pour les checkbox.
-      actions.push(["UpdateRecord","VALEURS_REPONSE",valueRow.id,{Valeur_texte:kind==="radio"?(previousProtected.length?(cols.find(c=>String(c.id)===String(previousProtected[0].Choix_Code))?.code??null):(selected[0]??null)):null}]);
+      actions.push(["UpdateRecord","VALEURS_REPONSE",valueRow.id,{Valeur_texte:kind==="radio"?(selected[0]??null):null}]);
       for(const c of selected){const col=cols.find(x=>String(x.code)===String(c));if(col)actions.push(["AddRecord","SELECTIONS_REPONSE",null,{Selection_Code:uniqueCode("SEL"),Valeur_Code:valueRow.id,Choix_Code:col.id,ValeurRef_Code:null,Structure_Code:null}]);}
-    }else for(const c of cols){if(c.hidden||c.readOnly)continue;const old=existing.find(v=>String(v.Question_Code)===String(r.id)&&String(v.ColonneMatrice_Code)===String(c.id));const val=rv?.[c.code]??"";const fields={Element_Code:element.id,Question_Code:r.id,ColonneMatrice_Code:c.id,Valeur_texte:kind==="text"?(val===""?null:String(val)):null,Valeur_nombre:kind==="number"&&(val!==""&&val!=null)?Number(val):null,Valeur_date:null,Valeur_booleen:null,Valeur_reference_Code:null,Valeur_structure_Code:null};if(old)actions.push(["UpdateRecord","VALEURS_REPONSE",old.id,fields]);else if(val!==""&&val!=null)actions.push(["AddRecord","VALEURS_REPONSE",null,{Valeur_Code:uniqueCode("VAL"),Cle_creation_ACL:creationAclKey(),...fields}]);}
+    }else for(const c of cols){const old=existing.find(v=>String(v.Question_Code)===String(r.id)&&String(v.ColonneMatrice_Code)===String(c.id));const val=rv?.[c.code]??"";const fields={Element_Code:element.id,Question_Code:r.id,ColonneMatrice_Code:c.id,Valeur_texte:kind==="text"?(val===""?null:String(val)):null,Valeur_nombre:kind==="number"&&(val!==""&&val!=null)?Number(val):null,Valeur_date:null,Valeur_booleen:null,Valeur_reference_Code:null,Valeur_structure_Code:null};if(old)actions.push(["UpdateRecord","VALEURS_REPONSE",old.id,fields]);else if(val!==""&&val!=null)actions.push(["AddRecord","VALEURS_REPONSE",null,{Valeur_Code:uniqueCode("VAL"),Cle_creation_ACL:creationAclKey(),...fields}]);}
   }
   if(actions.length)await grist.docApi.applyUserActions(actions);
 }
@@ -2669,7 +1586,6 @@ async function writeAnswers(element,questions,answers){
     if(isDisplayBlock(q))continue;
     const qc=codeOf(q.Question_Code); if(matrixKind(q)){await writeMatrixAnswer(element,q,answers);continue;} if(isTrue(q.Est_ligne_matrice))continue;
     const old=existing.find(v=>String(v.Question_Code)===String(q.id));
-    if(isTrue(old?.Lecture_seule_import))continue;
     if(isMultiQuestion(q)){
       let valueRow=old;
       if(!valueRow){
@@ -2696,24 +1612,18 @@ async function bumpElementRevision(element){const er=Number(element.Revision||0)
 async function savePrincipal(){try{
   state.saveError="";
   assertResponseEditable();
-  if(state.principalDirty && state.periodConfig?.enabled && !periodEditable(state.periodConfig,state.selectedPeriod)){
-    throw new Error("Les réponses générales de cette période sont en lecture seule.");
-  }
   // La navigation ne doit pas écrire le bloc principal s'il n'a pas été modifié
   // dans ce navigateur. Sur un lien collectif, une autre personne peut avoir
   // créé/enregistré une fiche entre-temps sans rendre cette session obsolète.
   if(!state.principalDirty){
-    if(state.periodConfig?.enabled && !periodEditable(state.periodConfig,state.selectedPeriod))return true;
     await ensureResponse();
     await refreshPersistenceRows();
-    const h=hydratedCurrentResponse();
-    state.response=h.response;state.principalElement=h.principalElement;state.answers=h.principalAnswers;state.principalReadOnlyQuestions=h.principalReadOnlyQuestions||{};state.fiches=h.fiches;
+    const h=hydrateResponse({REPONSES:state.definition.responses,ELEMENTS_REPONSE:state.definition.responseElements,VALEURS_REPONSE:state.definition.responseValues,SELECTIONS_REPONSE:state.definition.responseSelections},state.definition,state.response.Reponse_Code);
+    state.response=h.response;state.principalElement=h.principalElement;state.answers=h.principalAnswers;state.fiches=h.fiches;
     applyCampaignPersonalization();
     return true;
   }
   collectPrincipalMatrixAnswers(document,state.answers);
-  const invalidCoherence=(buildViewModel(state.definition,state.answers).pages||[]).flatMap(pg=>(pg.sections||[]).flatMap(sec=>sec.questions||[])).find(q=>coherenceResult(q,state.answers[codeOf(q.Question_Code)],state.answers)?.level==="blocking");
-  if(invalidCoherence){const issue=coherenceResult(invalidCoherence,state.answers[codeOf(invalidCoherence.Question_Code)],state.answers);showSaveError(new Error(`${first(invalidCoherence,["Libelle","Titre"],codeOf(invalidCoherence.Question_Code))} : ${issue.message}`));return false;}
   state.saving=true;render();
   await ensureResponse();
   // Concurrence optimiste au bon niveau : seule une modification concurrente
@@ -2726,255 +1636,39 @@ async function savePrincipal(){try{
   await writeAnswers(state.principalElement,qs,state.answers);
   await bumpElementRevision(state.principalElement);
   await refreshPersistenceRows();
-  const h=hydratedCurrentResponse();
-  state.response=h.response;state.principalElement=h.principalElement;state.answers=h.principalAnswers;state.principalReadOnlyQuestions=h.principalReadOnlyQuestions||{};state.fiches=h.fiches;state.principalDirty=false;
+  const h=hydrateResponse({REPONSES:state.definition.responses,ELEMENTS_REPONSE:state.definition.responseElements,VALEURS_REPONSE:state.definition.responseValues,SELECTIONS_REPONSE:state.definition.responseSelections},state.definition,state.response.Reponse_Code);
+  state.response=h.response;state.principalElement=h.principalElement;state.answers=h.principalAnswers;state.fiches=h.fiches;state.principalDirty=false;
   applyCampaignPersonalization();
   state.saving=false;
   return true;
-}catch(e){state.saving=false;clearActionFeedback();showSaveError(e);render();return false;}}
-async function persistFiche(type,editor,periodOverride=null){assertResponseEditable();await ensureResponse();await refreshPersistenceRows();if(editor.parentElementId){const parent=state.definition.responseElements.find(e=>String(e.id)===String(editor.parentElementId));if(!(editor.index==null?periodCanChangeStructure:periodEditable)(state.periodConfig,parent?.Periode_Code))throw new Error("La période de la fiche parente ne permet pas cette action.");if(isTrue(parent?.Lecture_seule_import))throw new Error("La fiche parente préremplie est en lecture seule.");}const scoped=(state.fiches[type.code]??[]).filter(f=>!editor.parentElementId||String(f.parentElementId)===String(editor.parentElementId));let fiche=editor.index==null?null:scoped[editor.index];if(fiche?.readOnlyImport)throw new Error("Cette fiche préremplie est en lecture seule.");
- if(!fiche&&!editor.parentElementId&&!periodCanChangeStructure(state.periodConfig,periodOverride||state.selectedPeriod))throw new Error("Création impossible dans une période archivée."); if(fiche&&!periodEditable(state.periodConfig,fiche.periodeCode))throw new Error("Cette période est archivée ou fermée à la modification.");let el=fiche?state.definition.responseElements.find(e=>e.id===fiche.elementId||codeOf(e.Element_Code)===fiche.elementCode):null;if(el){assertRevision(fiche.revision,el.Revision);}else{const ec=uniqueCode("ELT");const typeId=rowIdByCode(state.definition.ficheTypes,"TypeFiche_Code",type.code);const fields={Element_Code:ec,Reponse_Code:state.response.id,TypeFiche_Code:typeId,Type_element:editor.parentElementId?"Sous-fiche":"Fiche",Statut:"Brouillon",Ordre:scoped.length+1,Revision:1,Supprime_logiquement:false,Cle_creation_ACL:creationAclKey()};if(editor.parentElementId)fields.Parent_Code=editor.parentElementId;const selectedPeriod=periodForNewFiche(state.periodConfig,periodOverride||state.selectedPeriod,editor.parentElementId,state.definition.responseElements);if(selectedPeriod)fields.Periode_Code=selectedPeriod;await grist.docApi.applyUserActions([["AddRecord","ELEMENTS_REPONSE",null,fields]]);await refreshPersistenceRows();el=state.definition.responseElements.find(e=>codeOf(e.Element_Code)===ec);}
-  await writeAnswers(el,type.questions,editor.answers);await bumpElementRevision(el);await refreshPersistenceRows();const h=hydratedCurrentResponse();state.fiches=h.fiches;state.response=h.response;state.principalElement=h.principalElement;
+}catch(e){state.saving=false;showSaveError(e);render();return false;}}
+async function persistFiche(type,editor){assertResponseEditable();await ensureResponse();await refreshPersistenceRows();const scoped=(state.fiches[type.code]??[]).filter(f=>!editor.parentElementId||String(f.parentElementId)===String(editor.parentElementId));let fiche=editor.index==null?null:scoped[editor.index];let el=fiche?state.definition.responseElements.find(e=>e.id===fiche.elementId||codeOf(e.Element_Code)===fiche.elementCode):null;if(el){assertRevision(fiche.revision,el.Revision);}else{const ec=uniqueCode("ELT");const typeId=rowIdByCode(state.definition.ficheTypes,"TypeFiche_Code",type.code);const fields={Element_Code:ec,Reponse_Code:state.response.id,TypeFiche_Code:typeId,Type_element:editor.parentElementId?"Sous-fiche":"Fiche",Statut:"Brouillon",Ordre:scoped.length+1,Revision:1,Supprime_logiquement:false,Cle_creation_ACL:creationAclKey()};if(editor.parentElementId)fields.Parent_Code=editor.parentElementId;await grist.docApi.applyUserActions([["AddRecord","ELEMENTS_REPONSE",null,fields]]);await refreshPersistenceRows();el=state.definition.responseElements.find(e=>codeOf(e.Element_Code)===ec);}
+  await writeAnswers(el,type.questions,editor.answers);await bumpElementRevision(el);await refreshPersistenceRows();const h=hydrateResponse({REPONSES:state.definition.responses,ELEMENTS_REPONSE:state.definition.responseElements,VALEURS_REPONSE:state.definition.responseValues,SELECTIONS_REPONSE:state.definition.responseSelections},state.definition,state.response.Reponse_Code);state.fiches=h.fiches;state.response=h.response;state.principalElement=h.principalElement;
 }
-// Copie d'une fiche de répondant : réutilise le flux de création et ses ACL existantes.
-// Chaque élément et chaque valeur reçoit un nouvel identifiant via persistFiche.
-async function duplicateRespondentFiche(typeCode,index,parentElementId=null){
- if(state.saving||state.ficheEditor||state.subFicheEditor){showSaveError(new Error("Terminez l'édition en cours avant de dupliquer une fiche."));return;}
- const vm=buildViewModel(state.definition,state.answers);
- const page=vm.pages[state.pageIndex];
- const type=findRepeatableType(page?.repeatableTypes??[],typeCode);
- if(!type||!type.allowAdd)return;
- const isSub=parentElementId!=null;
- const list=isSub?(state.fiches[typeCode]??[]).filter(f=>String(f.parentElementId)===String(parentElementId)):(state.fiches[typeCode]??[]);
- const source=list[index];
- if(!source||source.readOnlyImport||!periodCanChangeStructure(state.periodConfig,source.periodeCode)||!periodCanChangeStructure(state.periodConfig,state.selectedPeriod)||!canAddFiche(type,list.filter(f=>periodMatches(state.periodConfig,state.selectedPeriod,f))))return;
- const answers=structuredClone(source.answers??{});
- // Mémoriser les sous-fiches avant de recharger les données après la création.
- const children=!isSub?(type.children??[]).flatMap(childType=>(state.fiches[childType.code]??[]).filter(f=>String(f.parentElementId)===String(source.elementId)).map(f=>({type:childType,answers:structuredClone(f.answers??{})}))):[];
- // Prévenir une copie partielle lorsque le maximum des sous-fiches serait dépassé.
- for(const child of children){if(!child.type.allowAdd){showSaveError(new Error("Une sous-fiche ne peut pas être ajoutée : duplication impossible."));return;}}
- if(state.previewMode){
-  const copy={...source,elementId:`preview-copy-${Date.now()}-${Math.random().toString(36).slice(2)}`,elementCode:"",answers,parentElementId:isSub?parentElementId:undefined,readOnlyImport:false};
-  (state.fiches[typeCode]??=[]).push(copy);
-  for(const child of children)(state.fiches[child.type.code]??=[]).push({elementId:`preview-sub-copy-${Date.now()}-${Math.random().toString(36).slice(2)}`,parentElementId:copy.elementId,answers:child.answers});
-  if(isSub)state.subFicheEditor={typeCode,index:list.length,parentElementId,answers};
-  else state.ficheEditor={typeCode,index:(state.fiches[typeCode]??[]).length-1,answers};
-  render();scrollToEditor(isSub?"[data-subfiche-editor]":"[data-fiche-editor]");return;
- }
- try{
-  assertResponseEditable();beginActionFeedback("Duplication de la fiche…");state.saving=true;render();
-  await persistFiche(type,{typeCode,index:null,parentElementId:isSub?parentElementId:undefined,answers});
-  const copies=state.fiches[typeCode]??[];
-  const created=isSub?copies.filter(f=>String(f.parentElementId)===String(parentElementId)).at(-1):copies.at(-1);
-  if(!created?.elementId)throw new Error("Nouvelle fiche introuvable après duplication.");
-  for(const child of children){
-   const siblings=(state.fiches[child.type.code]??[]).filter(f=>String(f.parentElementId)===String(created.elementId));
-   if(!canAddFiche(child.type,siblings))throw new Error("Nombre maximal de sous-fiches atteint.");
-   await persistFiche(child.type,{typeCode:child.type.code,index:null,parentElementId:created.elementId,answers:child.answers});
-  }
-  // Recharger l'identifiant de la nouvelle fiche après les créations des sous-fiches.
-  const updated=state.fiches[typeCode]??[];
-  if(isSub){const scoped=updated.filter(f=>String(f.parentElementId)===String(parentElementId));const newIndex=scoped.findIndex(f=>String(f.elementId)===String(created.elementId));state.subFicheEditor={typeCode,index:newIndex,parentElementId,answers};}
-  else {const newIndex=updated.findIndex(f=>String(f.elementId)===String(created.elementId));state.ficheEditor={typeCode,index:newIndex,answers};state.subFicheEditor=null;}
-  state.saving=false;showActionSuccess("Fiche dupliquée — vérifiez et modifiez la copie");render();scrollToEditor(isSub?"[data-subfiche-editor]":"[data-fiche-editor]");
- }catch(e){state.saving=false;clearActionFeedback();showSaveError(e);render();}
-}
+async function cancelCurrentFiche(typeCode,index){if(state.previewMode){deleteFiche(state,typeCode,index);render();return;}assertResponseEditable();const fiche=state.fiches[typeCode]?.[index];if(!fiche)return;try{state.saving=true;render();await refreshPersistenceRows();const el=state.definition.responseElements.find(e=>e.id===fiche.elementId);assertRevision(fiche.revision,el?.Revision);await grist.docApi.applyUserActions([["UpdateRecord","ELEMENTS_REPONSE",el.id,{Statut:"Annulé",Supprime_logiquement:true,Revision:Number(el.Revision||0)+1}],["UpdateRecord","REPONSES",state.response.id,{Date_modification:Date.now()/1000}]]);await refreshPersistenceRows();deleteFiche(state,typeCode,index);state.response=state.definition.responses.find(r=>r.id===state.response.id);state.saving=false;render();}catch(e){state.saving=false;showSaveError(e);render();}}
+async function cancelCurrentSubFiche(typeCode,parentElementId,index){const list=(state.fiches[typeCode]??[]).filter(f=>String(f.parentElementId)===String(parentElementId));const fiche=list[index];if(!fiche)return;if(state.previewMode){const all=state.fiches[typeCode]??[];const pos=all.indexOf(fiche);if(pos>=0)all.splice(pos,1);state.subFicheEditor=null;render();return;}try{state.saving=true;render();await refreshPersistenceRows();const el=state.definition.responseElements.find(e=>e.id===fiche.elementId);assertRevision(fiche.revision,el?.Revision);await grist.docApi.applyUserActions([["UpdateRecord","ELEMENTS_REPONSE",el.id,{Statut:"Annulé",Supprime_logiquement:true,Revision:Number(el.Revision||0)+1}],["UpdateRecord","REPONSES",state.response.id,{Date_modification:Date.now()/1000}]]);await refreshPersistenceRows();const h=hydrateResponse({REPONSES:state.definition.responses,ELEMENTS_REPONSE:state.definition.responseElements,VALEURS_REPONSE:state.definition.responseValues,SELECTIONS_REPONSE:state.definition.responseSelections},state.definition,state.response.Reponse_Code);state.fiches=h.fiches;state.response=h.response;state.saving=false;render();}catch(e){state.saving=false;showSaveError(e);render();}}
+async function finalizeResponse(){await ensureResponse();await checkResponseRevision();const activeElements=state.definition.responseElements.filter(e=>String(e.Reponse_Code)===String(state.response.id)&&!isTrue(e.Supprime_logiquement));const actions=activeElements.map(e=>["UpdateRecord","ELEMENTS_REPONSE",e.id,{Statut:"Validé",Revision:Number(e.Revision||0)+1}]);const now=Date.now()/1000;actions.push(["UpdateRecord","REPONSES",state.response.id,{Statut:"Validé",Revision:Number(state.response.Revision||0)+1,Date_modification:now,Date_validation:now}]);await grist.docApi.applyUserActions(actions);await refreshPersistenceRows();state.response=state.definition.responses.find(r=>r.id===state.response.id);const h=hydrateResponse({REPONSES:state.definition.responses,ELEMENTS_REPONSE:state.definition.responseElements,VALEURS_REPONSE:state.definition.responseValues,SELECTIONS_REPONSE:state.definition.responseSelections},state.definition,state.response.Reponse_Code);state.fiches=h.fiches;state.principalElement=h.principalElement;}
+function showSaveError(e){state.saveError=String(e?.message??e);const node=document.querySelector("#status");if(node)node.innerHTML=`<div class="status-error">${escapeHtml(state.saveError)}</div>`;}
 
-// Fenêtres de reprise indépendantes du rendu du questionnaire : pas de destination oubliée.
-function archiveCopyDialog(title,body,buttons){
- return new Promise(resolve=>{
-  const overlay=document.createElement("div");
-  overlay.setAttribute("role","presentation");
-  overlay.style.cssText="position:fixed;inset:0;z-index:100000;background:rgba(15,23,42,.60);display:flex;justify-content:center;align-items:center;padding:16px";
-  const panel=document.createElement("section");
-  panel.setAttribute("role","dialog");panel.setAttribute("aria-modal","true");panel.setAttribute("aria-label",title);
-  panel.style.cssText="background:#fff;color:#172033;border-radius:14px;padding:24px;width:min(100%,480px);max-height:90vh;overflow:auto;box-shadow:0 18px 55px #0005";
-  const h=document.createElement("h3");h.textContent=title;h.style.cssText="margin:0 0 16px;font-size:1.2rem";panel.append(h);
-  body(panel);
-  const actions=document.createElement("div");actions.style.cssText="display:flex;justify-content:flex-end;flex-wrap:wrap;gap:10px;margin-top:22px";
-  const previousFocus=document.activeElement;
-  const finish=value=>{document.removeEventListener("keydown",keyHandler,true);overlay.remove();previousFocus?.focus?.();resolve(value);};
-  const keyHandler=e=>{if(e.key==="Escape"){e.preventDefault();finish(null);}else if(e.key==="Tab"){const controls=[...panel.querySelectorAll("button,select")].filter(x=>!x.disabled);if(!controls.length)return;const first=controls[0],last=controls.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}};
-  document.addEventListener("keydown",keyHandler,true);
-  overlay.addEventListener("click",e=>{if(e.target===overlay)finish(null);});
-  buttons(actions,finish);panel.append(actions);overlay.append(panel);document.body.append(overlay);
-  (panel.querySelector("select")||panel.querySelector("button"))?.focus();
- });
-}
-function archiveCopyButton(label,primary,fn){
- const b=document.createElement("button");b.type="button";b.textContent=label;
- b.className=primary?"btn btn-primary":"btn";
- b.addEventListener("click",fn);return b;
-}
-function chooseArchiveCopyTarget(destinations,ficheTitle,sourcePeriod,childCount){
- return archiveCopyDialog("Reprendre une fiche",panel=>{
-  const info=document.createElement("p");info.textContent=`Fiche : ${ficheTitle}`;panel.append(info);
-  const source=document.createElement("p");source.textContent=`Période d'origine : ${sourcePeriod}`;panel.append(source);
-  const label=document.createElement("label");label.textContent="Période de destination";label.style.cssText="display:block;font-weight:600;margin-top:18px;margin-bottom:6px";
-  const select=document.createElement("select");select.dataset.archiveDestination="";select.style.cssText="display:block;width:100%;min-height:40px;padding:8px;border:1px solid #adb5bd;border-radius:6px";
-  if(destinations.length!==1){const placeholder=document.createElement("option");placeholder.value="";placeholder.textContent="Choisir une période…";select.append(placeholder);}
-  destinations.forEach(p=>{const opt=document.createElement("option");opt.value=p.Periode_Code;opt.textContent=p.Libelle||p.Periode_Code;select.append(opt);});
-  label.append(select);panel.append(label);
-  if(childCount>0){
-   const subLabel=document.createElement("label");
-   subLabel.style.cssText="display:inline-flex;align-items:center;justify-content:flex-start;gap:8px;margin-top:16px;cursor:pointer;width:auto;max-width:100%;font-weight:400";
-   const checkbox=document.createElement("input");checkbox.type="checkbox";checkbox.checked=true;checkbox.dataset.archiveCopyChildren="";
-   checkbox.style.cssText="display:inline-block;flex:0 0 16px;width:16px;min-width:16px;max-width:16px;height:16px;min-height:16px;margin:0;padding:0;vertical-align:middle";
-   const text=document.createElement("span");text.textContent=`Copier aussi les sous-fiches (${childCount})`;text.style.cssText="display:inline;flex:0 1 auto;width:auto;margin:0";
-   subLabel.append(checkbox,text);panel.append(subLabel);
-  }
-  const note=document.createElement("p");note.textContent="L'original restera dans les archives.";note.style.cssText="font-size:.9rem;color:#526070;margin-top:12px";panel.append(note);
- },(actions,finish)=>{
-  actions.append(archiveCopyButton("Annuler",false,()=>finish(null)));
-  const confirm=archiveCopyButton("Reprendre la fiche",true,()=>{const value=document.querySelector("[data-archive-destination]")?.value;if(value)finish({destination:value,copyChildren:document.querySelector("[data-archive-copy-children]")?.checked!==false});});
-  actions.append(confirm);
-  const select=document.querySelector("[data-archive-destination]");
-  // Le formulaire est encore détaché du DOM ici : mise à jour après insertion.
-  queueMicrotask(()=>{const input=document.querySelector("[data-archive-destination]");if(input){confirm.disabled=!input.value;input.addEventListener("change",()=>{confirm.disabled=!input.value;});}});
- });
-}
-function showArchiveCopySuccess(destinationLabel){
- return archiveCopyDialog("Fiche reprise avec succès",panel=>{
-  const p=document.createElement("p");p.textContent=`La fiche a été copiée dans « ${destinationLabel} ». La fiche originale est conservée dans les archives.`;panel.append(p);
- },(actions,finish)=>{
-  actions.append(archiveCopyButton("Continuer dans les archives",false,()=>finish(false)));
-  actions.append(archiveCopyButton("Voir la fiche copiée",true,()=>finish(true)));
- });
-}
-
-// Reprise explicite d'une ancienne fiche vers une période ouverte : jamais de modification de la source.
-// Copie les réponses et les sous-fiches directes, via les mêmes actions sécurisées que l'ajout ordinaire.
-async function copyArchivedFicheToPeriod(typeCode,index){
- if(state.saving||state.ficheEditor||state.subFicheEditor||state.principalDirty){showSaveError(new Error("Enregistrez ou annulez les modifications en cours avant la reprise."));return;}
- const destinations=(state.periodConfig?.selectable||[]).filter(p=>periodCanChangeStructure(state.periodConfig,p.Periode_Code));
- if(!destinations.length){showSaveError(new Error("Aucune période ouverte n'est disponible pour reprendre cette fiche."));return;}
- const sourceFiche=state.fiches[typeCode]?.[index];
- const sourceType=findRepeatableType(buildViewModel(state.definition,state.answers).pages[state.pageIndex]?.repeatableTypes??[],typeCode);
- const sourceCard=sourceFiche&&sourceType?ficheCardText(sourceType,state.definition,sourceFiche,index):null;
- const collectChildren=(ownerType,ownerId)=> (ownerType.children??[]).flatMap(childType=>
-   (state.fiches[childType.code]??[]).filter(f=>String(f.parentElementId)===String(ownerId)).map(f=>({type:childType,answers:structuredClone(f.answers??{}),source:f,children:collectChildren(childType,f.elementId)})));
- const children=sourceType&&sourceFiche?collectChildren(sourceType,sourceFiche.elementId):[];
- const descendants=nodes=>nodes.flatMap(n=>[n,...descendants(n.children)]);
- const allChildren=descendants(children);
- const request=await chooseArchiveCopyTarget(destinations,sourceCard?.title||"Fiche",periodLabel(state.periodConfig,sourceFiche?.periodeCode),allChildren.length);
- if(!request)return;
- const destination=request.destination;
- const target=destinations.find(p=>String(p.Periode_Code)===String(destination));
- if(!target||!periodCanChangeStructure(state.periodConfig,destination)){showSaveError(new Error("La période de destination n'est plus accessible à la saisie."));return;}
- const vm=buildViewModel(state.definition,state.answers);
- const type=findRepeatableType(vm.pages[state.pageIndex]?.repeatableTypes??[],typeCode);
- const source=state.fiches[typeCode]?.[index];
- if(!type||!type.allowAdd||!source||source.parentElementId||source.readOnlyImport||!source.periodeCode){showSaveError(new Error("Cette fiche ne peut pas être reprise."));return;}
- if(String(source.periodeCode)===String(destination)){showSaveError(new Error("Choisissez une période différente de celle de la fiche d'origine."));return;}
- const targetRows=(state.fiches[typeCode]??[]).filter(f=>String(f.periodeCode||"")===String(destination));
- if(!canAddFiche(type,targetRows)){showSaveError(new Error("Le nombre maximal de fiches est atteint pour la période de destination."));return;}
- const childrenToCopy=request.copyChildren?children:[];
- if(request.copyChildren && allChildren.some(c=>!c.type.allowAdd||c.source.readOnlyImport)){showSaveError(new Error("Certaines sous-fiches ne peuvent pas être recopiées automatiquement."));return;}
- if(state.previewMode){showSaveError(new Error("La reprise entre périodes doit être testée depuis une campagne TEST, et non depuis l'aperçu."));return;}
- try{
-  assertResponseEditable();state.saving=true;beginActionFeedback("Reprise de la fiche…");render();
-  await persistFiche(type,{typeCode,index:null,answers:structuredClone(source.answers??{})},destination);
-  const created=(state.fiches[typeCode]??[]).filter(f=>String(f.periodeCode)===String(destination)).at(-1);
-  if(!created?.elementId)throw new Error("La nouvelle fiche n'a pas été retrouvée après enregistrement.");
-  const saveChildren=async(nodes,parentId)=>{
-   for(const child of nodes){
-    const siblings=(state.fiches[child.type.code]??[]).filter(f=>String(f.parentElementId)===String(parentId));
-    if(!canAddFiche(child.type,siblings))throw new Error("Nombre maximal de sous-fiches atteint pendant la copie.");
-    await persistFiche(child.type,{typeCode:child.type.code,index:null,parentElementId:parentId,answers:child.answers});
-    const createdChild=(state.fiches[child.type.code]??[]).filter(f=>String(f.parentElementId)===String(parentId)).at(-1);
-    if(!createdChild?.elementId)throw new Error("Une sous-fiche copiée est introuvable.");
-    await saveChildren(child.children,createdChild.elementId);
-   }
-  };
-  await saveChildren(childrenToCopy,created.elementId);
-  state.saving=false;showActionSuccess(`Fiche reprise dans « ${target.Libelle||destination} » : l'originale est conservée.`,6000);render();
-  const seeCopy=await showArchiveCopySuccess(target.Libelle||destination);
-  if(seeCopy){
-   state.selectedPeriod=destination;
-   loadPrincipalForSelectedPeriod();
-   state.ficheListUi={};
-   state.pageHistory=[];
-   state.ficheEditor=null;
-   state.subFicheEditor=null;
-   render();
-  }
- }catch(e){state.saving=false;clearActionFeedback();showSaveError(new Error(`${e.message||e} Vérifiez les nouvelles fiches dans la période de destination avant de recommencer : une copie partielle peut avoir été créée.`));render();}
-}
-async function cancelCurrentFiche(typeCode,index){if(state.previewMode){deleteFiche(state,typeCode,index);render();return;}assertResponseEditable();const fiche=state.fiches[typeCode]?.[index];if(!fiche)return;if(fiche.readOnlyImport||!periodCanChangeStructure(state.periodConfig,fiche.periodeCode)){showSaveError(new Error("Cette fiche est en lecture seule et ne peut pas être supprimée."));render();return;}try{state.saving=true;render();await refreshPersistenceRows();const el=state.definition.responseElements.find(e=>e.id===fiche.elementId);assertRevision(fiche.revision,el?.Revision);await grist.docApi.applyUserActions([["UpdateRecord","ELEMENTS_REPONSE",el.id,{Statut:"Annulé",Supprime_logiquement:true,Revision:Number(el.Revision||0)+1}],["UpdateRecord","REPONSES",state.response.id,{Date_modification:Date.now()/1000}]]);await refreshPersistenceRows();deleteFiche(state,typeCode,index);state.response=state.definition.responses.find(r=>r.id===state.response.id);state.saving=false;render();}catch(e){state.saving=false;showSaveError(e);render();}}
-async function cancelCurrentSubFiche(typeCode,parentElementId,index){const list=(state.fiches[typeCode]??[]).filter(f=>String(f.parentElementId)===String(parentElementId));const fiche=list[index];if(!fiche)return;if(fiche.readOnlyImport||!periodCanChangeStructure(state.periodConfig,fiche.periodeCode)){showSaveError(new Error("Cette sous-fiche est en lecture seule et ne peut pas être supprimée."));render();return;}if(state.previewMode){const all=state.fiches[typeCode]??[];const pos=all.indexOf(fiche);if(pos>=0)all.splice(pos,1);state.subFicheEditor=null;render();return;}try{state.saving=true;render();await refreshPersistenceRows();const el=state.definition.responseElements.find(e=>e.id===fiche.elementId);assertRevision(fiche.revision,el?.Revision);await grist.docApi.applyUserActions([["UpdateRecord","ELEMENTS_REPONSE",el.id,{Statut:"Annulé",Supprime_logiquement:true,Revision:Number(el.Revision||0)+1}],["UpdateRecord","REPONSES",state.response.id,{Date_modification:Date.now()/1000}]]);await refreshPersistenceRows();const h=hydrateResponse({REPONSES:state.definition.responses,ELEMENTS_REPONSE:state.definition.responseElements,VALEURS_REPONSE:state.definition.responseValues,SELECTIONS_REPONSE:state.definition.responseSelections},state.definition,state.response.Reponse_Code);state.fiches=h.fiches;state.response=h.response;state.saving=false;render();}catch(e){state.saving=false;showSaveError(e);render();}}
-// Une validation globale ne doit jamais convertir les fiches de plusieurs périodes en « Validé ».
-function responseHasPeriodizedFiches(){
-  if(!state.periodConfig?.periods?.length)return false;
-  return Object.values(state.fiches??{}).some(list=>(list??[]).some(f=>Boolean(f.periodeCode)));
-}
-function globalValidationForbidden(){return Boolean(state.periodConfig?.enabled || responseHasPeriodizedFiches());}
-async function finalizeResponse(){if(globalValidationForbidden())throw new Error("Validation globale indisponible : des fiches sont rattachées à des périodes. Elles restent enregistrées individuellement, sans verrouillage des archives.");await ensureResponse();await checkResponseRevision();const activeElements=state.definition.responseElements.filter(e=>String(e.Reponse_Code)===String(state.response.id)&&!isTrue(e.Supprime_logiquement));const actions=activeElements.map(e=>["UpdateRecord","ELEMENTS_REPONSE",e.id,{Statut:"Validé",Revision:Number(e.Revision||0)+1}]);const now=Date.now()/1000;actions.push(["UpdateRecord","REPONSES",state.response.id,{Statut:"Validé",Revision:Number(state.response.Revision||0)+1,Date_modification:now,Date_validation:now}]);await grist.docApi.applyUserActions(actions);await refreshPersistenceRows();state.response=state.definition.responses.find(r=>r.id===state.response.id);const h=hydrateResponse({REPONSES:state.definition.responses,ELEMENTS_REPONSE:state.definition.responseElements,VALEURS_REPONSE:state.definition.responseValues,SELECTIONS_REPONSE:state.definition.responseSelections},state.definition,state.response.Reponse_Code);state.fiches=h.fiches;state.principalElement=h.principalElement;}
-function resumeRecoveryActionHtml(){
-  return [unavailableResumeMessage,unreadableCreationMessage].includes(state.saveError) && requestedResumeToken()
-    ? '<div style="margin-top:10px"><button type="button" class="btn btn-small" data-copy-recovery>Copier mon lien personnel de reprise</button></div>'
-    : "";
-}
-function bindResumeRecoveryAction(){
-  document.querySelector("#status [data-copy-recovery]")?.addEventListener("click",async event=>{
-    const button=event.currentTarget;
-    try{
-      const campaign=selectedCampaign(),token=requestedResumeToken();
-      const link=buildResumeUrl(campaignResumeBaseUrl(campaign,document.referrer),campaign.Jeton_acces,token);
-      await copyText(link);
-      button.textContent="✓ Lien copié";
-    }catch{button.textContent="Copie impossible : conservez le lien dans la barre d'adresse";}
-  });
-}
-function showSaveError(e){
-  state.saveError=String(e?.message??e);
-  const node=document.querySelector("#status");
-  if(node){node.innerHTML=`<div class="status-error">${escapeHtml(state.saveError)}${resumeRecoveryActionHtml()}</div>`;bindResumeRecoveryAction();}
-}
-
-function visibleUniqueCampaignResponses(campaign){
-  return (state.definition?.responses??[]).filter(r=>{
+function uniqueLinkAclVisibleResponse(){
+  let campaign;try{campaign=selectedCampaign()}catch{return null}
+  if(!isUniqueLinkCampaign(campaign))return null;
+  const rows=(state.definition?.responses??[]).filter(r=>{
     if(isTrue(r.Supprime_logiquement))return false;
     const raw=codeOf(r.Campagne_Code);
     return String(raw)===String(campaign.id)||String(raw)===String(codeOf(campaign.Campagne_Code));
   });
-}
-function uniqueLinkAclVisibleResponse(){
-  let campaign;try{campaign=selectedCampaign()}catch{return null}
-  if(!isUniqueLinkCampaign(campaign)||requestedResumeToken())return null;
-  const rows=visibleUniqueCampaignResponses(campaign);
   // With the LIEN_UNIQUE ACLs, a Reprise_ link exposes only its own response.
   // A bare public Acces_ link must expose none (including to OWNER; see ACL rule).
   return rows.length===1?rows[0]:null;
 }
 function ensureUniqueLinkPrivateResume(){
   let campaign;try{campaign=selectedCampaign()}catch{return false}
-  if(!isUniqueLinkCampaign(campaign)||requestedResumeToken())return false;
-  // Un propriétaire connecté peut voir toutes les réponses d'une campagne. Si
-  // son navigateur masque Reprise_ à l'iframe, on ne doit pas interpréter ce
-  // contexte ambigu comme une demande de nouveau brouillon.
-  if(visibleUniqueCampaignResponses(campaign).length>1)throw new Error("Plusieurs réponses sont visibles dans cette session Grist. Ouvrez le lien du questionnaire en navigation privée, déconnecté de Grist, afin d'éviter toute confusion entre répondants. Aucune réponse n'a été créée.");
-  if(uniqueLinkAclVisibleResponse())return false;
+  if(!isUniqueLinkCampaign(campaign)||requestedResumeToken()||uniqueLinkAclVisibleResponse())return false;
   const token=generateResumeToken();
+  setPendingUniqueResumeToken(token);
   const url=buildResumeUrl(campaignResumeBaseUrl(campaign,document.referrer),campaign.Jeton_acces,token);
-  if(!setPendingUniqueResumeToken(token,campaign.Jeton_acces))throw new Error("Le stockage de session du navigateur est indisponible. Pour éviter une réponse non récupérable, ouvrez le questionnaire dans un navigateur autorisant le stockage de session.");
-  try{const u=new URL(url);u.searchParams.set("style","singlePage");globalThis.top.location.href=u.toString();return true}catch{setPendingUniqueResumeToken("");throw new Error("Le lien privé n'a pas pu être ouvert. Aucune nouvelle réponse n'a été créée.")}
-}
-
-function renderDirectPreviewChooser(versions){
-  const root=document.querySelector("#form-root"),status=document.querySelector("#status"),nav=document.querySelector("#navigation"),remembered=storedPreviewVersion();
-  status.innerHTML='<div class="status-info">Ouverture directe du widget Questionnaire.</div>';
-  nav.innerHTML="";
-  root.innerHTML=`<section class="card"><h1>Aperçu du questionnaire</h1><p>Choisissez la version à afficher. Cet aperçu n’enregistre aucune réponse. Pour participer à une campagne, utilisez son lien de diffusion.</p><form id="direct-preview-form"><label for="direct-preview-version">Questionnaire / version</label><select id="direct-preview-version" name="version" required>${versions.map(v=>`<option value="${escapeHtml(v.code||String(v.id))}" ${(v.code===remembered||String(v.id)===remembered)?"selected":""}>${escapeHtml(v.title)}${v.number?` — version ${escapeHtml(String(v.number))}`:""}</option>`).join("")}</select><p><button type="submit" class="btn btn-primary">Ouvrir l’aperçu</button></p></form></section>`;
-  document.querySelector("#direct-preview-form").onsubmit=async event=>{
-    event.preventDefault();
-    const version=document.querySelector("#direct-preview-version").value;
-    if(!versions.some(v=>(v.code||String(v.id))===version))return;
-    state.directPreviewVersion=version;state.pageIndex=0;state.pageHistory=[];
-    state.answers={};state.fiches={};state.response=null;state.principalElement=null;state.selectedRecord=null;
-    state.principalDirty=false;state.principalReadOnlyQuestions={};state.ficheEditor=null;state.subFicheEditor=null;
-    setPendingUniqueResumeToken("");
-    await boot();
-  };
+  try{const u=new URL(url);u.searchParams.set("style","singlePage");globalThis.top.location.href=u.toString();return true}catch{setPendingUniqueResumeToken("");return false}
 }
 
 async function boot() {
@@ -2995,28 +1689,11 @@ async function boot() {
     // answer is entered. The reload gives ACLs an individual key from the start.
     if(!state.previewMode && ensureUniqueLinkPrivateResume())return;
     const resumed=state.previewMode?null:(accessibleResponse(state.definition)||uniqueLinkAclVisibleResponse());
-    // Si la reprise ne retrouve pas sa réponse, ne pas afficher une fiche vide
-    // donnant l'illusion qu'il faut recommencer et ne pas créer un doublon.
-    if(!state.previewMode && requestedResumeToken() && !resumed){
-      const campaign=selectedCampaign();
-      const issued=getIssuedResume(resumeStorage());
-      if(!isUniqueLinkCampaign(campaign)||!canCreateFromUniqueLink({issued,access:campaign.Jeton_acces,resume:requestedResumeToken()}))throw new Error(unavailableResumeMessage);
-    }
-    const rc=state.previewMode?null:(resumed?.Reponse_Code ?? (requestedResumeToken()?null:state.selectedRecord?.Reponse_Code));
-    if(rc){const h=hydrateResponse({REPONSES:state.definition.responses,ELEMENTS_REPONSE:state.definition.responseElements,VALEURS_REPONSE:state.definition.responseValues,SELECTIONS_REPONSE:state.definition.responseSelections},state.definition,rc); state.response=h.response; state.principalElement=h.principalElement; state.answers=h.principalAnswers; state.principalReadOnlyQuestions=h.principalReadOnlyQuestions||{}; state.fiches=h.fiches;}
+    const rc=state.previewMode?null:(resumed?.Reponse_Code ?? state.selectedRecord?.Reponse_Code);
+    if(rc){const h=hydrateResponse({REPONSES:state.definition.responses,ELEMENTS_REPONSE:state.definition.responseElements,VALEURS_REPONSE:state.definition.responseValues,SELECTIONS_REPONSE:state.definition.responseSelections},state.definition,rc); state.response=h.response; state.principalElement=h.principalElement; state.answers=h.principalAnswers; state.fiches=h.fiches;}
     if(!state.previewMode)applyCampaignPersonalization();
-    // Le mode permanent/classique est celui du questionnaire de la campagne
-    // ouverte, même lorsque le lien pointe vers une version plus ancienne.
-    let periodCampaign=null;
-    if(!state.previewMode){
-      try{periodCampaign=selectedCampaign();}catch{/* Le diagnostic normal du lien reste géré ailleurs. */}
-    }
-    state.periodConfig=await readPeriodConfiguration(grist.docApi,state.definition,periodCampaign);
-    state.selectedPeriod=state.periodConfig?.defaultPeriod||"";
-    if(state.response)loadPrincipalForSelectedPeriod();
     render();
   } catch(e) {
-    if(e?.code==="preview_selection_required"){renderDirectPreviewChooser(e.versions);return;}
     document.querySelector("#status").innerHTML=`<div class="status-error">${escapeHtml(e.message ?? e)}</div>`;
     document.querySelector("#form-root").innerHTML="";
   }
