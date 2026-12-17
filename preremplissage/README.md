@@ -43,3 +43,16 @@ Une réponse déjà créée par simple ouverture du lien peut désormais être r
 - Le contrôle vérifie que le type enfant correspond au type du parent.
 - Plusieurs niveaux de sous-fiches sont supportés si la hiérarchie `TYPES_FICHES.Parent_Code` les autorise.
 - La lecture seule importée reste prévue pour l'étape suivante et n'est pas encore appliquée.
+
+
+## V4.4.29 — Ordre des colonnes du modèle et fichier allégé
+
+- Le modèle Excel `Télécharger le modèle` trie les questions selon les pages, les sections, les types de fiches et le champ `Ordre` de la définition. Une question ajoutée puis déplacée dans le Concepteur apparaît maintenant à sa position logique dans l’export, pas en dernière colonne.
+- Le fichier importé peut être allégé : **les colonnes de questions sont facultatives**, seules les colonnes d’identification et de rattachement restent obligatoires.
+  - `REPONSES` : `IDENTIFIANT` (ou le nom choisi dans l'interface) et toute sélection de variables.
+  - `FICHES` : `IDENTIFIANT`, `TYPE_FICHE`, `CODE_FICHE` puis seulement les variables à préremplir.
+  - `SOUS_FICHES` : `IDENTIFIANT`, `TYPE_FICHE`, `CODE_FICHE`, `CODE_PARENT` puis seulement les variables à préremplir.
+  - Les feuilles non utilisées et les colonnes `__LECTURE_SEULE` sont facultatives. Si une colonne `__LECTURE_SEULE` est supprimée, elle ne force plus la lecture seule importée ; la lecture seule définie dans le Concepteur reste distincte.
+- Conserver les codes techniques (`Question_Code` et `TypeFiche_Code`) plutôt que les libellés, les `CODE_FICHE` uniques par participant, et un `CODE_PARENT` existant pour chaque sous-fiche.
+- **Prudence** : un import de préremplissage initial n’enrichit pas une réponse déjà commencée ; il est destiné à l'initialisation d'une réponse encore absente ou réellement vide. Après validation de l’analyse et des participants trouvés, n'exécuter l'import qu'une fois pour éviter les doublons en cas d'échec partiel.
+- Compatibilité : aucun changement de table, d'ACL ou de logique métier d'initialisation.
