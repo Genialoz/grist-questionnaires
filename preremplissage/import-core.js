@@ -35,3 +35,58 @@ export function analyzeSheets(sheets,ctx){
 }
 
 export function isReusableEmptyResponseState({status="",elementTypes=[],valueCount=0}={}){const st=String(status||"").trim().toLowerCase();if(["validé","valide","validated"].includes(st))return false;const types=(elementTypes||[]).map(x=>String(x||"").trim().toLowerCase());if(!types.includes("principal"))return false;if(types.some(x=>x==="fiche"||x==="sous-fiche"))return false;return Number(valueCount||0)===0}
+
+/**
+ * Propose une copie de fichier avec des CODE_FICHE uniques par identifiant.
+ * Aucun code déjà unique n'est modifié. Les doublons utilisés comme
+ * CODE_PARENT sont refusés : leur résolution nécessite un choix métier.
+ * La feuille et les lignes d'origine ne sont jamais modifiées.
+ */
+export function proposeUniqueFicheCodes(sheets=[],identifierColumn='IDENTIFIANT'){
+  const normKey=v=>String(v??'').trim();
+  const prepared=(sheets||[]).map(s=>({name:s.name,rows:(s.rows||[]).map(r=>Array.isArray(r)?[...r]:[])}));
+  const entries=[],parents=new Set(),used=new Map(),seq=new Map();
+  for(const sheet of prepared){
+    const kind=sheetKind(sheet.name);
+    if(kind!=='FICHES'&&kind!=='SOUS_FICHES')continue;
+    const headers=(sheet.rows[0]||[]).map(v=>normKey(v).toUpperCase());
+    const idCol=headers.indexOf(normKey(identifierColumn).toUpperCase()),codeCol=headers.indexOf('CODE_FICHE'),parentCol=headers.indexOf('CODE_PARENT');
+    if(idCol<0||codeCol<0)continue;
+    let logicalLine=1;
+    for(let i=1;i<sheet.rows.length;i++){
+      const row=sheet.rows[i];if(!row.some(v=>normKey(v)!==''))continue;
+      logicalLine++;
+      const id=normKey(row[idCol]),oldCode=normKey(row[codeCol]);
+      if(!id)continue; // Le contrôle d'identifiant reste du ressort de l'analyse.
+      entries.push({sheet:sheet.name,kind,row,codeCol,id,oldCode,line:logicalLine});
+      if(oldCode){
+        const key=`${id}::${oldCode}`;
+        if(!used.has(id))used.set(id,new Set());
+        used.get(id).add(oldCode);
+        const match=/^([A-Za-z]+)(\d+)$/.exec(oldCode);
+        if(match){const p=`${id}::${match[1].toUpperCase()}`;seq.set(p,Math.max(seq.get(p)||0,Number(match[2])))}
+      }
+      if(kind==='SOUS_FICHES'&&parentCol>=0&&normKey(row[parentCol]))parents.add(`${id}::${normKey(row[parentCol])}`);
+    }
+  }
+  const seen=new Set(),changes=[],blocked=[];
+  for(const e of entries){
+    const key=`${e.id}::${e.oldCode}`;
+    const duplicate=!!e.oldCode&&seen.has(key);
+    if(e.oldCode&&!duplicate){seen.add(key);continue}
+    if(duplicate&&parents.has(key)){
+      blocked.push(`${e.sheet}, ligne ${e.line} : le CODE_FICHE « ${e.oldCode} » de ${e.id} est en double et référencé par CODE_PARENT. Correction manuelle nécessaire.`);
+      continue;
+    }
+    let prefix=e.kind==='SOUS_FICHES'?'SF':'F',width=3;
+    const match=/^([A-Za-z]+)(\d+)$/.exec(e.oldCode);
+    if(match){prefix=match[1].toUpperCase();width=Math.max(3,match[2].length)}
+    const p=`${e.id}::${prefix}`,all=used.get(e.id)||new Set();
+    let counter=seq.get(p)||0,next;
+    do{counter++;next=prefix+String(counter).padStart(width,'0')}while(all.has(next));
+    seq.set(p,counter);all.add(next);used.set(e.id,all);
+    e.row[e.codeCol]=next;
+    changes.push({sheet:e.sheet,line:e.line,identifier:e.id,oldCode:e.oldCode,newCode:next});
+  }
+  return{ sheets:prepared, changes, blocked };
+}

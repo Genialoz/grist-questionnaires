@@ -11,3 +11,6 @@ button,.btn{border-radius:9px;min-height:42px;padding:10px 16px;font-weight:650}
 label{font-size:13px;font-weight:600;gap:8px}input,select{min-height:42px}input[type=checkbox]{min-height:auto}
 .grid{gap:20px}.hint{font-size:13px;line-height:1.65}.empty{background:#f7f8fc;border:1px dashed #dce2ec;border-radius:10px;padding:24px;color:#64708a}
 @media(max-width:700px){.app{padding:20px 14px}.panel,.card{padding:18px}header{flex-wrap:wrap;gap:12px}.actions-row{align-items:stretch;flex-direction:column}}
+
+/* V4.4.24 — réparation contrôlée du CODE_FICHE */
+.code-repair-actions{display:grid;justify-items:start;gap:4px;margin-top:12px}.code-repair-actions .btn[hidden]{display:none!important}.code-repair-actions .hint{margin:2px 0}
