@@ -5,6 +5,7 @@ import {serializeAnswer, hydrateResponse, assertRevision, validateWholeResponse,
 import {getIssuedResume, issueResume, claimResumeCreation, clearIssuedResume, canCreateFromUniqueLink, unavailableResumeMessage, unreadableCreationMessage} from "./reprise-guard.mjs";
 import {writeWorkbook} from "./xlsx-lite.js";
 import {effectiveQuestion,matrixValidationErrors,validateConfiguredQuestion,coherenceResult} from "./validation.js";
+import {completionFromConfirmation,hasCompletionBadges} from "./badge-completion.mjs";
 import {readPeriodConfiguration, periodSelectionHtml, periodLabel, periodForNewFiche, periodEditable, periodCanChangeStructure, periodMatches} from "./periodes.js";
 
 export const TABLES = [
@@ -1738,18 +1739,7 @@ function render() {
     const errors=required.some(q=>Boolean(validateConfiguredQuestion(q,state.answers[codeOf(q.Question_Code)],state.definition,state.answers)));
     return errors?{state:"pending",label:"En attente",hasRequired:true}:{state:"complete",label:"Complété",hasRequired:true};
   };
-  const confirmationCompletion=(holder,base,questions=[])=>{
-    if(!base)return null;
-    const mode=String(holder?.Mode_badge_completion||"automatique").trim().toLowerCase();
-    if(mode!=="question")return base;
-    if(base.hasRequired&&base.state==="pending")return base;
-    const questionCode=String(holder?.Question_badge_completion_Code||"").trim(),choiceCode=String(holder?.Choix_badge_completion_Code||"").trim();
-    if(!questionCode||!choiceCode)return {state:"pending",label:"En attente",hasRequired:base.hasRequired};
-    const q=questions.find(x=>codeOf(x.Question_Code)===questionCode);
-    if(!q)return {state:"pending",label:"En attente",hasRequired:base.hasRequired};
-    const answer=state.answers[questionCode],confirmed=Array.isArray(answer)?answer.map(String).includes(choiceCode):String(answer??"")===choiceCode;
-    return confirmed?{state:"complete",label:"Complété",hasRequired:base.hasRequired}:{state:"pending",label:"En attente",hasRequired:base.hasRequired};
-  };
+  const confirmationCompletion=(holder,base,questions=[])=>completionFromConfirmation(holder,base,questions,state.answers);
   const sectionCompletion=section=>isTrue(section?.Afficher_badge_completion)?confirmationCompletion(section,sectionCompletionCore(section),section.questions??[]):null;
   const repeatableCompletion=type=>{
     const list=(fichesForCurrentPeriod()[type.code]??[]);
@@ -2372,7 +2362,10 @@ function onAnswer(e) {
   const drivesFilter=(state.definition.choiceFilters ?? []).some(f=>String(f.Source ?? "Question")==="Question" && resolveRefCode(f.Question_source_Code,state.definition.questions,"Question_Code")===code);
   const drivesDataTable=(state.definition.questions ?? []).some(q=>isDataTableQuestion(q)&&String(q.TD_Mode||"all")==="personalized"&&String(q.TD_Context_Source||"campaign")==="question"&&String(q.TD_Context_Question||"")===String(code));
   const isMultiSelect=e.target.dataset.multiselect==="1";
-  const needsRender=e.target.type==="radio" || (e.target.type==="checkbox"&&!isMultiSelect) || state.definition.rules.some(r=>codeOf(r.Question_source_Code)===code) || drivesFilter || drivesDataTable;
+  // Actualiser les badges du sommaire dès qu'une réponse est validée par le contrôle.
+  // Sur un champ texte, éviter le rerender à chaque frappe (événement « input »).
+  const drivesCompletionBadge=e.type==="change"&&hasCompletionBadges(state.definition);
+  const needsRender=e.target.type==="radio" || (e.target.type==="checkbox"&&!isMultiSelect) || state.definition.rules.some(r=>codeOf(r.Question_source_Code)===code) || drivesFilter || drivesDataTable || drivesCompletionBadge;
   if(isMultiSelect){if(needsRender)renderPreservingMultiSelectPosition(e.target);else refreshMultiSelectSummary(e.target,state.answers[code]);}
   else if(needsRender)renderPreservingInputFocus(e.target);
 }
