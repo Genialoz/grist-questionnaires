@@ -1,4 +1,5 @@
 import {safeRichUrl} from "../shared/rich-links.mjs";
+import {normalizeDisplaySort, sortFicheRows} from "./fiche-display-sort.mjs";
 import {ficheIdentifier,ficheHeading} from "../shared/fiche-identifiant.js";
 import {rowsFromTable, sortByOrder, codeOf, evaluateCondition, isTrue, isRequiredQuestion, validateQuestion, cleanNumber, sumNumbers} from "../shared/grist-common.js";
 import {serializeAnswer, hydrateResponse, assertRevision, validateWholeResponse, generateResumeToken, findResponseByResumeToken} from "./persistence.js";
@@ -593,6 +594,7 @@ export function buildRepeatableTypes(def, pageCode) {
       counterLabel:first(type,["Libelle_compteur"],""),
       emptyMessage:first(type,["Message_aucune_fiche"],""),
       filterThreshold:(()=>{const n=Number(type.Seuil_affichage_filtres);return !Number.isFinite(n)||n<=0?5:Math.floor(n)})(),
+      defaultSort:normalizeDisplaySort(type.Tri_affichage_defaut),
       filterConfigDefined:(def.ficheFilters ?? []).some(f=>resolveRefCode(f.TypeFiche_Code,def.ficheTypes,"TypeFiche_Code")===code),
       filterRows:sortByOrder((def.ficheFilters ?? []).filter(f=>active(f)&&resolveRefCode(f.TypeFiche_Code,def.ficheTypes,"TypeFiche_Code")===code)),
       minimum:Number(type.Minimum || 0),
@@ -644,7 +646,12 @@ function renderSubFiches(parentType,parentFiche,readOnly=false){
   if(!childTypes.length)return "";
   return `<div class="subfiches subfiches-inline">${childTypes.map(type=>{
     const list=childFiches(type,parentFiche);
-    const cards=list.map((fiche,index)=>{const card=ficheCardText(type,state.definition,fiche,index),locked=readOnly||fiche.readOnlyImport||!periodEditable(state.periodConfig,fiche.periodeCode||parentFiche.periodeCode);return `<article class="fiche-card subfiche-card${fiche.readOnlyImport?" imported-readonly-card":""}"><div class="fiche-card-main"><strong class="fiche-title">${escapeHtml(card.title)}</strong>${card.identifier?`<div class="fiche-identifier">${escapeHtml(card.identifier)}</div>`:""}${fiche.readOnlyImport?`<span class="import-readonly-badge">Lecture seule</span>`:""}${card.summaries.length?`<div class="fiche-summary">${card.summaries.map(i=>`<div><span class="fiche-summary-label">${escapeHtml(i.label)} :</span> ${escapeHtml(i.value)}</div>`).join("")}</div>`:""}</div><div class="fiche-actions"><button type="button" class="btn btn-small" data-edit-subfiche="${escapeHtml(type.code)}" data-parent-element="${parentFiche.elementId}" data-sub-index="${index}">${locked?"Consulter":"Modifier"}</button>${!locked&&periodCanChangeStructure(state.periodConfig,fiche.periodeCode||parentFiche.periodeCode)&&canAddFiche(type,list)?`<button type="button" class="btn btn-small" data-duplicate-subfiche="${escapeHtml(type.code)}" data-parent-element="${parentFiche.elementId}" data-sub-index="${index}">Dupliquer</button>`:""}${!locked&&periodCanChangeStructure(state.periodConfig,fiche.periodeCode||parentFiche.periodeCode)&&type.allowDelete?`<button type="button" class="btn btn-small" data-delete-subfiche="${escapeHtml(type.code)}" data-parent-element="${parentFiche.elementId}" data-sub-index="${index}">Supprimer</button>`:""}</div></article>`}).join("");
+    // Tri visuel seulement : index désigne toujours la position d'origine pour Modifier / Supprimer.
+    const displayRows=filterAndSortFiches(list, state.ficheListUi?.[type.code]??{}, {
+      defaultSort:type.defaultSort,
+      titleForFiche:(fiche,index)=>ficheCardText(type,state.definition,fiche,index).title
+    });
+    const cards=displayRows.map(({fiche,index})=>{const card=ficheCardText(type,state.definition,fiche,index),locked=readOnly||fiche.readOnlyImport||!periodEditable(state.periodConfig,fiche.periodeCode||parentFiche.periodeCode);return `<article class="fiche-card subfiche-card${fiche.readOnlyImport?" imported-readonly-card":""}"><div class="fiche-card-main"><strong class="fiche-title">${escapeHtml(card.title)}</strong>${card.identifier?`<div class="fiche-identifier">${escapeHtml(card.identifier)}</div>`:""}${fiche.readOnlyImport?`<span class="import-readonly-badge">Lecture seule</span>`:""}${card.summaries.length?`<div class="fiche-summary">${card.summaries.map(i=>`<div><span class="fiche-summary-label">${escapeHtml(i.label)} :</span> ${escapeHtml(i.value)}</div>`).join("")}</div>`:""}</div><div class="fiche-actions"><button type="button" class="btn btn-small" data-edit-subfiche="${escapeHtml(type.code)}" data-parent-element="${parentFiche.elementId}" data-sub-index="${index}">${locked?"Consulter":"Modifier"}</button>${!locked&&periodCanChangeStructure(state.periodConfig,fiche.periodeCode||parentFiche.periodeCode)&&canAddFiche(type,list)?`<button type="button" class="btn btn-small" data-duplicate-subfiche="${escapeHtml(type.code)}" data-parent-element="${parentFiche.elementId}" data-sub-index="${index}">Dupliquer</button>`:""}${!locked&&periodCanChangeStructure(state.periodConfig,fiche.periodeCode||parentFiche.periodeCode)&&type.allowDelete?`<button type="button" class="btn btn-small" data-delete-subfiche="${escapeHtml(type.code)}" data-parent-element="${parentFiche.elementId}" data-sub-index="${index}">Supprimer</button>`:""}</div></article>`}).join("");
     const canAdd=!readOnly&&!parentFiche.readOnlyImport&&periodCanChangeStructure(state.periodConfig,parentFiche.periodeCode)&&type.allowAdd&&(type.maximum==null||list.length<type.maximum);
     const ed=state.subFicheEditor?.typeCode===type.code&&String(state.subFicheEditor.parentElementId)===String(parentFiche.elementId)?state.subFicheEditor:null;
     const editedFiche=ed&&ed.index!=null?list[ed.index]:null,editorLocked=readOnly||Boolean(editedFiche?.readOnlyImport)||(!!editedFiche&&!periodEditable(state.periodConfig,editedFiche.periodeCode||parentFiche.periodeCode));
@@ -1550,10 +1557,7 @@ export function filterAndSortFiches(list=[], ui={}) {
   for (const [questionCode,wanted] of Object.entries(filters)) {
     if (wanted!=="" && wanted!=null) rows=rows.filter(({fiche})=>(Array.isArray(fiche.answers?.[questionCode])?fiche.answers[questionCode].map(String).includes(String(wanted)):String(fiche.answers?.[questionCode] ?? "")===String(wanted)));
   }
-  const sort=ui.sort ?? "recent";
-  if(sort==="oldest") rows.sort((a,b)=>a.index-b.index);
-  else rows.sort((a,b)=>b.index-a.index);
-  return rows;
+  return sortFicheRows(rows,ui.sort??ui.defaultSort??"recent",ui.titleForFiche);
 }
 
 function ficheFilterQuestions(type,def) {
@@ -1640,15 +1644,21 @@ export function renderRepeatableType(type,targetState,def,readOnly=false) {
 
   const editor=targetState.ficheEditor?.typeCode===type.code ? targetState.ficheEditor : null;
   const atMax=false; // Le maximum est calculé ci-dessous pour la période sélectionnée.
-  const ui=targetState.ficheListUi?.[type.code] ?? {query:"",sort:"recent"};
-  const visibleRows=filterAndSortFiches(list,ui).filter(({fiche})=>periodMatches(periods,targetState.selectedPeriod,fiche));
+  const ui=targetState.ficheListUi?.[type.code] ?? {};
+  const selectedSort=normalizeDisplaySort(ui.sort??type.defaultSort);
+  const visibleRows=filterAndSortFiches(list,{
+    ...ui,
+    defaultSort:type.defaultSort,
+    titleForFiche:(fiche,index)=>ficheCardText(type,def,fiche,index).title
+  }).filter(({fiche})=>periodMatches(periods,targetState.selectedPeriod,fiche));
   const shownList=list.filter(f=>periodMatches(periods,targetState.selectedPeriod,f));
   // Le maximum est compté sur la période affichée, pas sur les archives.
   const periodAtMax=type.maximum!=null && shownList.length>=type.maximum;
   const hasActiveFilters=Object.values(ui.filters ?? {}).some(v=>v!=="" && v!=null);
-  const showTools=list.length>=type.filterThreshold || Boolean(ui.query) || hasActiveFilters;
-  const filters=ficheFilterTools(type,ui,def,list);
-  const tools=showTools ? `<div class="fiche-list-tools"><label class="fiche-search"><span class="sr-only">Rechercher dans les ${escapeHtml(type.labelPlural.toLowerCase())}</span><input type="search" placeholder="Rechercher…" value="${escapeHtml(ui.query ?? "")}" data-fiche-search="${escapeHtml(type.code)}"></label>${filters}<label class="fiche-sort"><span>Trier</span><select data-fiche-sort="${escapeHtml(type.code)}"><option value="recent"${ui.sort!=="oldest"?" selected":""}>Plus récentes</option><option value="oldest"${ui.sort==="oldest"?" selected":""}>Plus anciennes</option></select></label>${(ui.query||hasActiveFilters)?`<button type="button" class="btn btn-small fiche-reset" data-fiche-reset="${escapeHtml(type.code)}">Réinitialiser</button>`:""}</div>` : "";
+  const showSearchTools=list.length>=type.filterThreshold || Boolean(ui.query) || hasActiveFilters;
+  const showTools=showSearchTools || list.length>=2;
+  const filters=showSearchTools?ficheFilterTools(type,ui,def,list):"";
+  const tools=showTools ? `<div class="fiche-list-tools">${showSearchTools?`<label class="fiche-search"><span class="sr-only">Rechercher dans les ${escapeHtml(type.labelPlural.toLowerCase())}</span><input type="search" placeholder="Rechercher…" value="${escapeHtml(ui.query ?? "")}" data-fiche-search="${escapeHtml(type.code)}"></label>${filters}`:""}<label class="fiche-sort"><span>Trier</span><select data-fiche-sort="${escapeHtml(type.code)}"><option value="recent"${selectedSort==="recent"?" selected":""}>Plus récentes</option><option value="oldest"${selectedSort==="oldest"?" selected":""}>Plus anciennes</option><option value="title_asc"${selectedSort==="title_asc"?" selected":""}>Titre A → Z</option><option value="title_desc"${selectedSort==="title_desc"?" selected":""}>Titre Z → A</option></select></label>${(ui.query||hasActiveFilters)?`<button type="button" class="btn btn-small fiche-reset" data-fiche-reset="${escapeHtml(type.code)}">Réinitialiser</button>`:""}</div>` : "";
   const cards=visibleRows.map(({fiche,index})=>{const completeness=ficheCompleteness(type,def,fiche,targetState.answers??{},targetState.fiches),card=ficheCardText(type,def,fiche,index),locked=readOnly||fiche.readOnlyImport||!periodEditable(periods,fiche.periodeCode);const periodBadge=periods?.enabled?`<span class="fiche-period-badge">${escapeHtml(periodLabel(periods,fiche.periodeCode))}</span>`:"";return `<article class="fiche-card${fiche.readOnlyImport?" imported-readonly-card":""}"><div class="fiche-card-main"><div class="fiche-title-row"><strong class="fiche-title">${escapeHtml(card.title)}</strong> ${periodBadge}<span class="fiche-status fiche-status-${escapeHtml(completeness.state)}">${escapeHtml(completeness.label)}</span>${locked?` <span class="import-readonly-badge">Lecture seule</span>`:""}</div>${card.identifier?`<div class="fiche-identifier">${escapeHtml(card.identifier)}</div>`:""}${card.summaries.length?`<div class="fiche-summary">${card.summaries.map(item=>`<div class="fiche-summary-item"><span class="fiche-summary-label">${escapeHtml(item.label)} :</span> ${escapeHtml(item.value)}</div>`).join("")}</div>`:""}${subFicheOverview(type,fiche)}</div><div class="fiche-actions"><button type="button" class="btn btn-small" data-edit-fiche="${escapeHtml(type.code)}" data-index="${index}">${locked?"Consulter":"Modifier"}</button>${!locked && periodCanChangeStructure(periods,fiche.periodeCode) && canAddFiche(type,shownList)?`<button type="button" class="btn btn-small" data-duplicate-fiche="${escapeHtml(type.code)}" data-index="${index}">Dupliquer</button>`:""}${periods?.enabled && !fiche.readOnlyImport && !!fiche.periodeCode && (periods.selectable||[]).length && !periodCanChangeStructure(periods,fiche.periodeCode) && type.allowAdd ? `<button type="button" class="btn btn-small" data-copy-archive-fiche="${escapeHtml(type.code)}" data-index="${index}">Reprendre cette fiche</button>` : ""}${!locked && periodCanChangeStructure(periods,fiche.periodeCode) && type.allowDelete?`<button type="button" class="btn btn-small" data-delete-fiche="${escapeHtml(type.code)}" data-index="${index}">Supprimer</button>`:""}</div></article>`;}).join("");
   const empty=shownList.length===0 ? `<p class="empty-fiches">${escapeHtml(type.emptyMessage||`Aucun ${type.labelSingular.toLowerCase()} saisi.`)}</p>` : visibleRows.length===0 ? `<p class="empty-fiches">Aucune fiche ne correspond aux critères.</p>` : "";
   const editedFiche=editor&&editor.index!==null?list[editor.index]:null,editorReadOnly=readOnly||Boolean(editedFiche?.readOnlyImport)||(!!editedFiche&&!periodEditable(periods,editedFiche.periodeCode));
