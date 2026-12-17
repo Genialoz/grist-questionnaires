@@ -285,3 +285,7 @@ body{font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;line-height
 .comparison-settings-group .comparison-reference-field select{width:100%;min-width:0;max-width:100%;font-size:.91rem}
 @media(max-width:850px){.comparison-settings-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.comparison-settings-group:last-child{grid-column:1/-1}}
 @media(max-width:550px){.comparison-settings-grid{grid-template-columns:1fr}.comparison-settings-group:last-child{grid-column:auto}}
+
+/* V4.4.23 : liens explicites dans les titres, descriptions et aides. */
+#app .card a[href^="https://"],#app .card a[href^="http://"]{color:#1555a5;text-decoration:underline;text-underline-offset:2px;overflow-wrap:anywhere}
+#app .card a:focus-visible{outline:2px solid #1555a5;outline-offset:2px}
