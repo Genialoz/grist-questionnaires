@@ -1,4 +1,5 @@
 import {safeRichUrl} from "../shared/rich-links.mjs";
+import {shouldHideEmptyReadOnlyText} from "../shared/masquer-texte-vide.mjs";
 import {normalizeDisplaySort, sortFicheRows} from "./fiche-display-sort.mjs";
 import {ficheIdentifier,ficheHeading} from "../shared/fiche-identifiant.js";
 import {rowsFromTable, sortByOrder, codeOf, evaluateCondition, isTrue, isRequiredQuestion, validateQuestion, cleanNumber, sumNumbers} from "../shared/grist-common.js";
@@ -677,7 +678,7 @@ export function visibleFicheQuestions(type, def, answers={}) {
   const questions=authoritative.length ? authoritative : (type.questions ?? []);
   applySingleChoiceAutomation(def,answers);
   return questions
-    .filter(q=>!isTrue(q.Masquee) && !isTrue(q.Est_ligne_matrice) && displayBlockKind(q)!=="toc" && displayBlockKind(q)!=="indicators" && conditionVisible(q.Condition_affichage_Code,def,answers,diagnostics) && !shouldAutoHideSingleChoice(q,def,answers))
+    .filter(q=>!isTrue(q.Masquee) && !isTrue(q.Est_ligne_matrice) && displayBlockKind(q)!=="toc" && displayBlockKind(q)!=="indicators" && conditionVisible(q.Condition_affichage_Code,def,answers,diagnostics) && !shouldAutoHideSingleChoice(q,def,answers) && !shouldHideEmptyReadOnlyText(q,answers))
     .map(q=>({...effectiveQuestion(q,def,answers),options:optionsFor(q,def,answers)}));
 }
 
@@ -694,7 +695,7 @@ export function buildViewModel(def, answers={}) {
           !resolveRefCode(q.TypeFiche_Code,def.ficheTypes,"TypeFiche_Code") &&
           !isTrue(q.Est_ligne_matrice)
         ))
-          .filter(q=>!isTrue(q.Masquee) && conditionVisible(q.Condition_affichage_Code,def,answers,diagnostics) && !shouldAutoHideSingleChoice(q,def,answers))
+          .filter(q=>!isTrue(q.Masquee) && conditionVisible(q.Condition_affichage_Code,def,answers,diagnostics) && !shouldAutoHideSingleChoice(q,def,answers) && !shouldHideEmptyReadOnlyText(q,answers))
           .map(q=>({...effectiveQuestion(q,def,answers), options:optionsFor(q,def,answers)}));
         return {...section,questions};
       });
