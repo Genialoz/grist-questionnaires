@@ -1,3 +1,4 @@
+import {safeRichUrl} from "../shared/rich-links.mjs";
 import {initDesignerUI, enhanceInspector, questionPreview, previewDraftLabels, enhanceChoiceLists} from "./ui.js";
 import {initPeriodManager} from "./periodes.js";
 import {verifierRattachements} from "./espaces-regles.mjs";
@@ -62,7 +63,15 @@ async function createQuestionnaire(fd){
  const createdV=(S.data.VERSIONS_QUESTIONNAIRES||[]).find(v=>codeOf(v.Version_Code)===vCode);if(!createdV)throw new Error("Première version créée mais introuvable après relecture.");
  S.questionnaire=qCode;S.version=vCode;S.selected=null;renderSelectors();status("Questionnaire créé. Vous pouvez maintenant ajouter sa première page.",false,true);
 }
-function openNewQuestionnaireDialog(){const d=$("#new-questionnaire-dialog");$("#new-questionnaire-form").reset();d.showModal()}
+function openNewQuestionnaireDialog(){
+ const d=$("#new-questionnaire-dialog"),form=$("#new-questionnaire-form");
+ form.reset();bindRichTextEditors(form);
+ for(const source of form.querySelectorAll(".rich-text-source")){
+  const editor=source.nextElementSibling?.querySelector(".rich-text-editor");
+  if(editor)editor.innerHTML=richTextHtml(source.value);
+ }
+ d.showModal();
+}
 function fileToDataUrl(file){return new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(String(r.result||""));r.onerror=()=>reject(new Error("Impossible de lire le logo."));r.readAsDataURL(file)})}
 function currentLogo(){const v=versionRow();return first(v,["Logo_Data","Logo_URL","Logo","Url_logo"],"")}
 function refreshLogoPreview(src=currentLogo()){const img=$("#logo-preview"),empty=$("#logo-empty"),wrap=$("#logo-preview-wrap"),f=$("#general-info-form");if(wrap&&f){wrap.className=`logo-preview-wrap logo-${f.elements["logo-size"].value||"moyen"} align-${f.elements["logo-align"].value||"gauche"}`}if(src){img.src=src;img.hidden=false;empty.hidden=true}else{img.removeAttribute("src");img.hidden=true;empty.hidden=false}}
@@ -164,7 +173,7 @@ const vm=r=>!("Version_Code" in r)||ref(r.Version_Code,S.data.VERSIONS_QUESTIONN
 function current(){const visible=r=>vm(r)&&(S.showInactive||active(r));return {pages:sortByOrder(S.data.PAGES.filter(visible)),sections:sortByOrder(S.data.SECTIONS.filter(visible)),questions:sortByOrder(S.data.QUESTIONS.filter(visible)),fiches:sortByOrder(S.data.TYPES_FICHES.filter(visible))}}
 function ficheParentCode(f){return ref(f?.Parent_Code,S.data.TYPES_FICHES,"TypeFiche_Code")}
 function isSubFiche(f){return Boolean(ficheParentCode(f))}
-function item(t,r,txt,cls){const on=S.selected?.type===t&&String(S.selected.row.id)===String(r.id);let kindLabel=t==="page"?"Page":t==="section"?"Section":t==="fiche"?(isSubFiche(r)?"Sous-fiche":"Fiche"):"Question";if(t==="question"){const dk=displayBlockKind(r);if(dk==="description")kindLabel="Texte";else if(dk==="sommaire")kindLabel="Sommaire";else if(dk==="indicateurs")kindLabel="Indicateurs"}const variableBadge=t==="question"&&codeOf(r.Question_Code)?`<span class="tree-variable" title="Variable : ${esc(codeOf(r.Question_Code))}">${esc(codeOf(r.Question_Code))}</span>`:"";const kindBadge=`<span class="tree-kind tree-kind-${esc(t)}">${esc(kindLabel)}</span>`;const inactiveBadge=!active(r)?'<span class="badge badge-inactive">Inactif</span>':"";const draggable=(t==="page"||t==="section"||t==="question")&&active(r);return `<button class="tree-item ${cls} ${on?"selected":""} ${!active(r)?"tree-inactive":""}" data-type="${t}" data-id="${r.id}" ${draggable?'draggable="true" title="Glisser-déposer pour réordonner"':""}><span class="tree-item-main">${kindBadge}<span class="tree-item-label">${richTextHtml(txt)}</span>${variableBadge}</span>${inactiveBadge}</button>`}
+function item(t,r,txt,cls){const on=S.selected?.type===t&&String(S.selected.row.id)===String(r.id);let kindLabel=t==="page"?"Page":t==="section"?"Section":t==="fiche"?(isSubFiche(r)?"Sous-fiche":"Fiche"):"Question";if(t==="question"){const dk=displayBlockKind(r);if(dk==="description")kindLabel="Texte";else if(dk==="sommaire")kindLabel="Sommaire";else if(dk==="indicateurs")kindLabel="Indicateurs"}const variableBadge=t==="question"&&codeOf(r.Question_Code)?`<span class="tree-variable" title="Variable : ${esc(codeOf(r.Question_Code))}">${esc(codeOf(r.Question_Code))}</span>`:"";const kindBadge=`<span class="tree-kind tree-kind-${esc(t)}">${esc(kindLabel)}</span>`;const inactiveBadge=!active(r)?'<span class="badge badge-inactive">Inactif</span>':"";const draggable=(t==="page"||t==="section"||t==="question")&&active(r);return `<button class="tree-item ${cls} ${on?"selected":""} ${!active(r)?"tree-inactive":""}" data-type="${t}" data-id="${r.id}" ${draggable?'draggable="true" title="Glisser-déposer pour réordonner"':""}><span class="tree-item-main">${kindBadge}<span class="tree-item-label">${richTextHtml(txt,false)}</span>${variableBadge}</span>${inactiveBadge}</button>`}
 // État purement visuel de l'arborescence : aucune modification des données Grist.
 const collapsedTreeNodes=new Set();
 function treeNodeDepth(el){
@@ -410,11 +419,11 @@ function bindTreeDragDrop(){
 function select(t,id){if(!confirmDraftDiscard())return;const r=rows(t).find(x=>String(x.id)===String(id));if(!r)return;S.selected={type:t,row:r};renderTree();renderEditor()}
 
 // HTML enrichi limité aux mises en forme autorisées. Les autres balises/attributs sont écartés.
-function richTextHtml(value){
+function richTextHtml(value, allowLinks=true){
  const raw=String(value??"");
  if(!/<[a-z][\s\S]*?>/i.test(raw))return esc(raw).replace(/\n/g,"<br>");
  const template=document.createElement("template");template.innerHTML=raw;
- const allowed=new Set(["B","STRONG","I","EM","U","BR","SPAN","FONT","DIV","P"]);
+ const allowed=new Set(["B","STRONG","I","EM","U","BR","SPAN","FONT","DIV","P","A"]);
  const allowedFonts=new Set(["Arial","Georgia","Verdana","Tahoma","Times New Roman","Courier New"]);
  const render=node=>{
   if(node.nodeType===3)return esc(node.textContent);
@@ -422,6 +431,10 @@ function richTextHtml(value){
   const tag=node.tagName;if(!allowed.has(tag))return ["SCRIPT","STYLE","IFRAME","SVG","MATH","IMG","OBJECT"].includes(tag)?"":Array.from(node.childNodes).map(render).join("");
   if(tag==="BR")return "<br>";
   const content=Array.from(node.childNodes).map(render).join("");
+  if(tag==="A"){
+   const href=allowLinks?safeRichUrl(node.getAttribute("href")):null;
+   return href?`<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${content}</a>`:content;
+  }
   if(tag==="DIV"||tag==="P")return `<span>${content}</span><br>`;
   if(tag==="FONT"||tag==="SPAN"){
    const css=[];const font=(node.getAttribute("face")||node.style.fontFamily||"").replace(/["']/g,"").trim();
@@ -574,13 +587,20 @@ function renderFicheEditor(row){
  const questionOpts=[["","— Aucune —"],...qs.map(q=>[String(q.id),`${label(q,"question")} (${codeOf(q.Question_Code)})`])];
  const sub=isSubFiche(row),children=(S.data.TYPES_FICHES||[]).filter(f=>active(f)&&vm(f)&&ficheParentCode(f)===codeOf(row.TypeFiche_Code));
  $("#canvas").innerHTML=`<div class="preview-card"><span class="badge">${sub?"Sous-fiche":"Fiche"}</span><h2>${esc(label(row,"fiche"))}</h2><p>${qs.length} question${qs.length>1?"s":""} dans cette ${sub?"sous-fiche":"fiche"}.</p><div class="form-actions"><button type="button" class="btn btn-primary" id="add-fiche-question">+ Ajouter une question à la ${sub?"sous-fiche":"fiche"}</button>${!sub?'<button type="button" class="secondary-btn" id="add-subfiche">+ Ajouter une sous-fiche</button>':""}</div></div>${qs.length?`<div class="preview-card fiche-questions-overview"><details class="fiche-question-list-details" open><summary>Questions de la ${sub?"sous-fiche":"fiche"} (${qs.length})</summary><label class="fiche-question-search-label" for="fiche-question-search">Rechercher une question</label><input id="fiche-question-search" type="search" autocomplete="off" placeholder="Rechercher par libellé…" aria-label="Filtrer les questions de la fiche"><p id="fiche-question-search-empty" class="field-help" hidden>Aucune question ne correspond à la recherche.</p><div class="fiche-question-search-results">${qs.map(q=>{const choices=choicesFor(q),t=questionType(q),isChoice=/radio|case|liste|déroul|deroul|choix/i.test(t);return `<div class="fiche-question-overview"><button type="button" class="tree-item tree-question" data-open-fiche-question="${q.id}">${esc(label(q,"question"))} <span class="fiche-question-edit">Modifier ↗</span></button>${isChoice&&choices.length?`<details class="fiche-question-choices"><summary>${choices.length} modalité(s) — afficher la liste</summary><div class="fiche-question-options">${choices.map(c=>`<span>${esc(first(c,["Libelle","Libellé","Valeur"],""))}</span>`).join("")}</div><button type="button" class="secondary-btn" data-open-fiche-question="${q.id}">Modifier les modalités</button></details>`:""}</div>`}).join("")}</div></details></div>`:`<div class="empty-state">Cette ${sub?"sous-fiche":"fiche"} ne contient aucune question.</div>`}${!sub&&children.length?`<div class="preview-card"><h3>Sous-fiches</h3>${children.map(f=>`<button type="button" class="tree-item tree-fiche" data-open-subfiche="${f.id}">${esc(label(f,"fiche"))}</button>`).join("")}</div>`:""}`;
- let h=`<form id="edit-form" class="form-grid fiche-editor-form"><div class="fiche-editor-tabs" role="tablist" aria-label="Réglages de la ${sub?"sous-fiche":"fiche"}"><button type="button" class="fiche-editor-tab is-active" data-fiche-tab="general" role="tab" aria-selected="true">Général</button><button type="button" class="fiche-editor-tab" data-fiche-tab="appearance" role="tab" aria-selected="false">Affichage</button><button type="button" class="fiche-editor-tab" data-fiche-tab="rules" role="tab" aria-selected="false">Règles</button></div><div class="fiche-editor-pane" data-fiche-pane="general" role="tabpanel"><div class="editor-section"><h3>Libellés et messages</h3>`;;if(sing)h+=input("fiche-singulier","Libellé au singulier",row[sing]??"");if(plur)h+=input("fiche-pluriel","Libellé au pluriel",row[plur]??"");if(counter)h+=input("fiche-counter","Libellé du compteur",row[counter]??"");if(emptyMsg)h+=input("fiche-empty-message","Message lorsqu’aucune fiche n’est saisie",row[emptyMsg]??"");h+=input("fiche-add-button-label","Texte du bouton d’ajout (facultatif)",row.Libelle_bouton_ajout??"");h+='<p class="field-help">Exemple : « Ajouter une autre personne ». Si vide, le libellé habituel est conservé.</p>';
+ const technicalTypeCode=String(codeOf(row.TypeFiche_Code)||"");
+ let h=`<form id="edit-form" class="form-grid fiche-editor-form"><div class="fiche-code-reference"><div><strong>Code technique ${sub?"de la sous-fiche":"de la fiche"}</strong><div class="field-help">À renseigner dans la colonne TYPE_FICHE du modèle de préremplissage (${sub?"SOUS_FICHES":"FICHES"}).</div></div><div class="fiche-code-actions"><input id="fiche-technical-code" aria-label="Code technique du type de fiche" type="text" readonly spellcheck="false" value="${esc(technicalTypeCode)}"><button type="button" class="secondary-btn" id="copy-fiche-technical-code">Copier le code</button></div></div><div class="fiche-editor-tabs" role="tablist" aria-label="Réglages de la ${sub?"sous-fiche":"fiche"}"><button type="button" class="fiche-editor-tab is-active" data-fiche-tab="general" role="tab" aria-selected="true">Général</button><button type="button" class="fiche-editor-tab" data-fiche-tab="appearance" role="tab" aria-selected="false">Affichage</button><button type="button" class="fiche-editor-tab" data-fiche-tab="rules" role="tab" aria-selected="false">Règles</button></div><div class="fiche-editor-pane" data-fiche-pane="general" role="tabpanel"><div class="editor-section"><h3>Libellés et messages</h3>`;;if(sing)h+=input("fiche-singulier","Libellé au singulier",row[sing]??"");if(plur)h+=input("fiche-pluriel","Libellé au pluriel",row[plur]??"");if(counter)h+=input("fiche-counter","Libellé du compteur",row[counter]??"");if(emptyMsg)h+=input("fiche-empty-message","Message lorsqu’aucune fiche n’est saisie",row[emptyMsg]??"");h+=input("fiche-add-button-label","Texte du bouton d’ajout (facultatif)",row.Libelle_bouton_ajout??"");h+='<p class="field-help">Exemple : « Ajouter une autre personne ». Si vide, le libellé habituel est conservé.</p>';
  h+='</div></div><div class="fiche-editor-pane" data-fiche-pane="appearance" role="tabpanel" hidden><div class="editor-section"><h3>Présentation de la fiche</h3>';if(titleRef)h+=selectHtml("fiche-title-question","Variable utilisée comme titre",row[titleRef]??"",questionOpts);if(summaryRef)h+=multiQuestionChoices("fiche-summary-question","Variables affichées dans le résumé",row[summaryRef],qs);h+=`<div class="fiche-identifier-settings"><label class="check"><input type="checkbox" name="fiche-show-identifier" id="fiche-show-identifier" ${row.Masquer_identifiant===true||row.Masquer_identifiant===1||row.Masquer_identifiant==="true"?"":"checked"}> Afficher l’identifiant de la ${sub?"sous-fiche":"fiche"}</label><label for="fiche-identifier-prefix" class="fiche-identifier-prefix-label">Préfixe de l’identifiant</label><input type="text" name="fiche-identifier-prefix" id="fiche-identifier-prefix" maxlength="80" value="${esc(String(row.Prefixe_identifiant??"").trim()||"Fiche")}" placeholder="Fiche"><p class="field-help">L’identifiant n’est qu’un repère visuel : les codes techniques et les données restent inchangés.</p><div class="fiche-identifier-preview" aria-live="polite"><span class="field-help">Aperçu : </span><strong id="fiche-identifier-preview-value"></strong></div></div><p class="field-help">Le titre principal vient de la variable choisie lorsqu’elle est renseignée ; les variables de résumé conservent leur libellé et leur valeur.</p></div></div>`;h+='<div class="fiche-editor-pane" data-fiche-pane="rules" role="tabpanel" hidden><div class="editor-section"><h3>Nombre de fiches</h3><div class="two-cols">';if(min)h+=input("fiche-min","Minimum",row[min]??0,"number");if(max)h+=input("fiche-max","Maximum",row[max]??"","number");h+='</div><p class="field-help">Laissez le maximum vide pour ne pas fixer de limite.</p></div><div class="editor-section"><h3>Filtres de la liste des fiches</h3>';if(filterThreshold)h+=input("fiche-filter-threshold","Afficher les filtres à partir de",row[filterThreshold]??5,"number");h+='<p class="field-help">Pour choisir les filtres, ouvrez directement les questions de cette fiche et cochez « Utiliser comme filtre de la liste des fiches ».</p></div>';
  const ficheConditionField=field(row,["Condition_Code"]);
  if(ficheConditionField){const currentFicheCondition=conditionByRef(row[ficheConditionField]);h+=`<div class="editor-section"><h3>Condition d’affichage</h3><p class="field-help">La ${sub?"sous-fiche":"fiche"} reste visible si aucune condition n’est définie. Les réponses déjà enregistrées sont conservées si elle devient masquée.</p><div class="condition-card"><strong>Afficher cette ${sub?"sous-fiche":"fiche"} si…</strong><div>${esc(conditionSummary(currentFicheCondition))}</div><button type="button" class="secondary-btn" id="edit-fiche-condition">${currentFicheCondition?"Modifier la condition":"Ajouter une condition"}</button></div></div>`}
  else h+='<div class="editor-section"><h3>Condition d’affichage</h3><p class="field-help">La colonne Condition_Code est introuvable dans TYPES_FICHES. Vérifiez la configuration de la table Grist.</p></div>';
  h+='<div class="editor-section"><h3>Comportement</h3>';h+=ficheBoolField(row,"Autoriser_ajout","Autoriser l’ajout");h+=ficheBoolField(row,"Autoriser_suppression","Autoriser la suppression");if(order)h+=input("fiche-order","Ordre",row[order]??0,"number");if(act)h+=`<label class="check"><input name="fiche-active" type="checkbox" ${active(row)?"checked":""}> Actif</label>`;h+='</div></div><div class="form-actions"><button class="btn btn-primary" type="submit">Enregistrer</button><button class="secondary-btn" type="button" id="duplicate-fiche-content">Dupliquer avec contenu</button><button class="secondary-btn" type="button" id="delete-fiche">Supprimer</button></div></form>';$("#properties").innerHTML=h;
  const ficheForm=$("#edit-form");
+ const codeInput=ficheForm.querySelector("#fiche-technical-code");
+ ficheForm.querySelector("#copy-fiche-technical-code")?.addEventListener("click",async()=>{
+  const val=String(codeInput?.value||"");if(!val)return;
+  try{await navigator.clipboard.writeText(val);status("Code technique copié.",false,true)}
+  catch{codeInput?.focus();codeInput?.select();status("Copie non autorisée par le navigateur : code sélectionné, utilisez Ctrl+C.",false,true)}
+ });
  // Chaque bouton pilote explicitement son panneau, même dans les inspecteurs étroits.
  const ficheTabs=[...ficheForm.querySelectorAll("[data-fiche-tab]")];
  const fichePanes=[...ficheForm.querySelectorAll("[data-fiche-pane]")];
@@ -1839,7 +1859,7 @@ function buildResultsWorkbook(items,groupName,filterLabel,options={}){const cach
  const summary=exportSummaryRows(items,selectedResponses,base,baseDefs,groupName,filterLabel,{ficheStats,matrixStats});
  const readme=[["EXPORT GRISTIONNAIRE"],["Questionnaire",label(questionnaireRow(),"questionnaire")],["Version",label(versionRow(),"version")],["Campagne",groupName],["Exporté le",new Date()],["Périmètre",filterLabel],["Réponses exportées",selectedResponses.length],["Lignes attendues affichées",items.length],[],["Feuille","Utilisation"],["SYNTHESE","Analyse descriptive automatique : indicateurs globaux, questions simples, fiches, sous-fiches et matrices."],["BASE_ANALYSE","Restitution globale exploitable : une ligne par réponse, avec identifiant stable de l’unité de diffusion puis variables principales. Les choix multiples sont dépliés en indicateurs 0/1."],["RESTITUTION_PARTICIPANTS","Restitution par unité de diffusion : une ligne par lien personnalisé, y compris les non-répondants, avec statut et variables principales. En LIEN_UNIQUE, une ligne par réponse reçue."],["INDICATEURS_PARTICIPANTS","Optionnel : indicateurs structurés par unité de diffusion lorsque l’option est cochée au moment de l’export."],["DICTIONNAIRE","Dictionnaire des variables de BASE_ANALYSE."],["MODALITES","Codes, valeurs et libellés des modalités."],["REPONSES","Métadonnées lisibles des réponses."],["CHOIX_MULTIPLES","Format long des sélections multiples."],["FICHES","Éléments répétés de niveau fiche."],["SOUS_FICHES","Éléments répétés de niveau sous-fiche."],["MATRICES","Format long des cellules de matrices, avec type de matrice explicite."],[],["Règles d'analyse","Une cellule vide signifie absence de valeur enregistrée ; elle ne doit pas être assimilée à 0 ou Non. Les colonnes 0/1 de choix multiples valent 1 si la modalité est sélectionnée, 0 sinon. Les fiches et matrices sont conservées en tables longues afin de ne pas perdre leur structure répétée."],["Tableau_donnees","Les questions Tableau_donnees sont des données de contexte en lecture seule : elles ne constituent pas des réponses et sont donc volontairement exclues de BASE_ANALYSE. Leur définition reste portée par le questionnaire."]];const sheets=[{name:"SYNTHESE",rows:summary},{name:"README",rows:readme},{name:"BASE_ANALYSE",rows:base},{name:"RESTITUTION_PARTICIPANTS",rows:participantRows}];if(options.includeParticipantIndicators)sheets.push({name:"INDICATEURS_PARTICIPANTS",rows:participantIndicators});sheets.push({name:"DICTIONNAIRE",rows:dict},{name:"MODALITES",rows:mods},{name:"REPONSES",rows:respRows},{name:"CHOIX_MULTIPLES",rows:multi},{name:"FICHES",rows:fiche},{name:"SOUS_FICHES",rows:subfiche},{name:"MATRICES",rows:matrix});return sheets}
 function downloadBlob(blob,name){const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},1000)}
-function wordText(v=""){return esc(String(v??"")).replace(/\r?\n/g,"<br>")}
+function wordText(v=""){return richTextHtml(v)}
 function wordQuestionCode(q){return String(codeOf(q?.Question_Code)||q?.id||"")}
 function wordQuestionHelp(q){return first(q,["Aide","Description","Texte_aide"],"")}
 function wordRequired(q){return String(q?.Mode_obligation||"").trim().toLowerCase()==="obligatoire"}
@@ -1918,7 +1938,7 @@ async function start(){try{grist.ready({requiredAccess:"full"});await reload();a
 // The existing editor owns the form, bindings and saves. Presentation only moves its nodes.
 function bindRichTextEditors(form=document.querySelector("#edit-form")){
  if(!form)return;
- const fieldNames=["title","description","fiche-singulier","fiche-pluriel","fiche-empty-message","mp-default-text","final-validation-message",...Array.from(form.querySelectorAll('[name^="mp-rule-text-"]')).map(el=>el.name)];
+ const fieldNames=["title","description","display-title","introduction","footer","fiche-singulier","fiche-pluriel","fiche-empty-message","mp-default-text","final-validation-message",...Array.from(form.querySelectorAll('[name^="mp-rule-text-"]')).map(el=>el.name)];
  for(const name of fieldNames){
   const source=form.elements.namedItem(name);
   if(!source||source.dataset.richAttached)continue;
@@ -1939,11 +1959,28 @@ function bindRichTextEditors(form=document.querySelector("#edit-form")){
    editor.addEventListener("keydown",()=>requestAnimationFrame(captureRange));
   const restoreRange=()=>{const sel=window.getSelection();if(sel&&sel.rangeCount&&editor.contains(sel.anchorNode)&&editor.contains(sel.focusNode))savedRange=sel.getRangeAt(0).cloneRange();editor.focus({preventScroll:true});if(savedRange){const live=window.getSelection();live.removeAllRanges();live.addRange(savedRange)}};
   editor.addEventListener("keyup",captureRange);editor.addEventListener("mouseup",captureRange);
-  const sync=()=>{source.value=editor.innerHTML;source.dispatchEvent(new Event("input",{bubbles:true}))};
+  const sync=()=>{source.value=richTextHtml(editor.innerHTML);source.dispatchEvent(new Event("input",{bubbles:true}))};
   editor.addEventListener("input",sync);
   editor.addEventListener("paste",e=>{e.preventDefault();document.execCommand("insertText",false,e.clipboardData.getData("text/plain"))});
   const cmd=(label,command,value)=>{const button=document.createElement("button");button.type="button";button.className="rich-tool";button.textContent=label;button.title=label;button.addEventListener("mousedown",e=>e.preventDefault());button.onclick=()=>{restoreRange();document.execCommand(command,false,value??null);captureRange();sync()};toolbar.append(button)};
   cmd("G","bold");cmd("I","italic");cmd("S̲","underline");
+  const linkBtn=document.createElement("button");linkBtn.type="button";linkBtn.className="rich-tool";linkBtn.textContent="🔗 Lien";linkBtn.title="Insérer un lien HTTPS sur le texte sélectionné";
+  linkBtn.addEventListener("mousedown",e=>e.preventDefault());
+  linkBtn.onclick=()=>{
+   captureRange();
+   const raw=window.prompt("Adresse URL du lien (https://…)","https://");if(raw===null)return;
+   const href=safeRichUrl(raw);
+   if(!href){window.alert("Lien non valide. Utilisez une adresse http:// ou https:// complète.");return;}
+   const current=String(savedRange?.toString()||"");
+   const text=current?"":window.prompt("Texte affiché pour ce lien",href);
+   if(text===null||(!current&&!text.trim()))return;
+   restoreRange();
+   if(current){document.execCommand("createLink",false,href);}
+   else{document.execCommand("insertHTML",false,`<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>`);}
+   editor.querySelectorAll("a").forEach(a=>{a.target="_blank";a.rel="noopener noreferrer"});
+   captureRange();sync();
+  };toolbar.append(linkBtn);
+  cmd("Retirer lien","unlink");
   const font=document.createElement("select");font.title="Police de la sélection";
   for(const f of ["Police","Arial","Georgia","Verdana","Tahoma","Times New Roman","Courier New"]){const o=document.createElement("option");o.value=f==="Police"?"":f;o.textContent=f;font.append(o)}
   font.addEventListener("pointerdown",captureRange);font.onchange=()=>{if(font.value){restoreRange();document.execCommand("fontName",false,font.value);captureRange();sync()}font.selectedIndex=0};toolbar.append(font);

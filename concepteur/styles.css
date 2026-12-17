@@ -873,3 +873,13 @@ body[data-module="concepteur"] .td-canvas-preview .preview-data-table td {min-wi
 #results-dashboard .result-stat[data-result-status]:focus-visible{outline:2px solid #2563eb;outline-offset:3px}
 @media(max-width:850px){#results-content .results-filters{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:550px){#results-content .results-filters{grid-template-columns:minmax(0,1fr)}}
+
+/* V4.4.23 : code de préremplissage et liens hypertextes */
+body[data-module="concepteur"] .fiche-code-reference{display:grid;gap:7px;padding:12px;border:1px solid #d5ddec;background:#f6f8fc;border-radius:9px;min-width:0}
+body[data-module="concepteur"] .fiche-code-reference strong{font-size:13px;color:#24324c}
+body[data-module="concepteur"] .fiche-code-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+body[data-module="concepteur"] .fiche-code-actions input{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;min-width:180px;flex:1;background:#fff;color:#233b5b}
+body[data-module="concepteur"] .fiche-code-actions button{white-space:nowrap;flex-shrink:0}
+body[data-module="concepteur"] .rich-text-editor a,body[data-module="concepteur"] .preview-card a,body[data-module="concepteur"] .design-question a{color:#1454ac;text-decoration:underline;text-underline-offset:2px}
+body[data-module="concepteur"] .rich-text-editor a:focus-visible,body[data-module="concepteur"] .preview-card a:focus-visible{outline:2px solid #1454ac;outline-offset:2px}
+@media(max-width:600px){body[data-module="concepteur"] .fiche-code-actions{flex-direction:column;align-items:stretch}body[data-module="concepteur"] .fiche-code-actions input{width:100%;flex:auto}}
