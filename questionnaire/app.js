@@ -2436,11 +2436,13 @@ function showWholeResponseValidationErrors(vm,allErrors){
   const issue=firstWholeResponseError(vm,allErrors);
   if(issue&&issue.pageIndex!==state.pageIndex)navigateToPage(vm,issue.pageIndex);
   render();
-  const total=Object.keys(allErrors.principal??{}).length+Object.keys(allErrors.fiches??{}).length;
-  const prefix=total===1?"1 élément doit être corrigé":""+total+" éléments doivent être corrigés";
-  const detail=issue?` ${issue.kind==="question"?`Question « ${issue.label} »`:`Fiches « ${issue.label} »`} : ${issue.message}`:" Vérifiez les questions obligatoires et les fiches du questionnaire.";
+  // Le résumé reste volontairement générique : le numéro automatique
+  // d'une fiche peut ne pas correspondre au libellé métier saisi.
   const summary=document.querySelector("[data-page-validation-summary]");
-  if(summary){summary.textContent=`Validation impossible : ${prefix}.${detail}`;summary.hidden=false;}
+  if(summary){
+    summary.textContent="Validation impossible : des données obligatoires restent à renseigner avant de valider le questionnaire.";
+    summary.hidden=false;
+  }
   let target=null;
   if(issue?.kind==="question"){
     const selector=CSS.escape(issue.code);
@@ -2458,9 +2460,9 @@ function showWholeResponseValidationErrors(vm,allErrors){
     }
     target=target||node||document.querySelector(`[data-fiche-type="${selector}"]`);
   }
-  // Un message doit toujours rester visible, même si la question est dans
-  // une fiche repliée ou absente du DOM courant.
-  (target||summary)?.scrollIntoView?.({behavior:"smooth",block:"center"});
+  // Le message générique doit rester visible, même lorsque la première
+  // erreur appartient à une fiche repliée ou se trouve plus bas dans la page.
+  (summary||target)?.scrollIntoView?.({behavior:"smooth",block:"center"});
 }
 
 async function finalizeFromToc(vm) {
