@@ -1386,6 +1386,43 @@ function campaignPersonalization(){
 function applyCampaignPersonalization(){const p=campaignPersonalization();if(p)state.answers[p.questionCode]=p.value;return p}
 function campaignLocksQuestion(q){const p=campaignPersonalization();return Boolean(p&&p.questionCode===codeOf(q.Question_Code))}
 
+// Ajuster uniquement les champs réponse (hors matrices, recherche et diagnostic).
+// Ce branchement s'applique aussi aux fiches et sous-fiches après chaque rendu.
+function resizeAnswerTextarea(el){
+  if(!el || el.tagName!=="TEXTAREA") return;
+  const minHeight=el.dataset.answerAutogrow==="short"?42:110;
+  el.style.height="auto";
+  el.style.height=`${Math.max(minHeight,el.scrollHeight+(el.offsetHeight-el.clientHeight))}px`;
+}
+let answerTextareaResizeBound=false;
+function bindAnswerTextareas(root){
+  root.querySelectorAll('textarea[data-answer-autogrow]').forEach(el=>{
+    resizeAnswerTextarea(el);
+    if(el.dataset.answerAutogrow==="short"){
+      el.addEventListener("keydown",event=>{
+        if(event.key==="Enter" && !event.isComposing) event.preventDefault();
+      });
+    }
+    el.addEventListener("input",()=>{
+      if(el.dataset.answerAutogrow==="short" && /[\r\n]/.test(el.value)){
+        const original=el.value,pos=el.selectionStart;
+        el.value=original.replace(/[\r\n]+/g," ");
+        if(typeof pos==="number"){
+          const cursor=original.slice(0,pos).replace(/[\r\n]+/g," ").length;
+          el.setSelectionRange(cursor,cursor);
+        }
+      }
+      resizeAnswerTextarea(el);
+    });
+  });
+  if(!answerTextareaResizeBound && typeof window!=="undefined"){
+    window.addEventListener("resize",()=>{
+      document.querySelectorAll('#form-root textarea[data-answer-autogrow]').forEach(resizeAnswerTextarea);
+    });
+    answerTextareaResizeBound=true;
+  }
+}
+
 function renderControl(q, answers=state.answers, ficheMode=false, forcedReadOnly=false) {
   const code=codeOf(q.Question_Code), kind=controlKind(q), value=answers[code] ?? "", locked=!ficheMode&&campaignLocksQuestion(q), importedLocked=!ficheMode&&isTrue(state.principalReadOnlyQuestions?.[code]), readOnly=isTrue(q.Lecture_seule)||locked||importedLocked||forcedReadOnly;
   const attrs=[
@@ -1396,7 +1433,14 @@ function renderControl(q, answers=state.answers, ficheMode=false, forcedReadOnly
     q.Longueur_max!==""&&q.Longueur_max!=null&&Number(q.Longueur_max)>0?`maxlength="${escapeHtml(q.Longueur_max)}"`:"",
     readOnly?"disabled":""
   ].filter(Boolean).join(" ");
-  if (kind==="textarea") return `<textarea ${attrs}>${escapeHtml(value)}</textarea>`;
+  // Texte court : conserver une saisie sur une ligne logique, mais laisser
+  // le texte s'afficher sur plusieurs lignes visuelles quand il est long.
+  const questionType=String(q.Type_question??q.Type??"").trim().toLowerCase();
+  const shortText=kind==="text" && (questionType==="texte court" || questionType==="texte");
+  if(kind==="textarea" || shortText){
+    const size=shortText?"short":"long",minHeight=shortText?42:110;
+    return `<textarea ${attrs} rows="${shortText?1:3}" data-answer-autogrow="${size}" style="min-height:${minHeight}px;box-sizing:border-box;overflow-y:hidden;resize:vertical">${escapeHtml(value)}</textarea>`;
+  }
   if (kind==="select") {const forced=locked?campaignPersonalization():null;const opts=[...(q.options??[])];if(locked&&forced&&String(forced.value)!==""&&!opts.some(o=>String(o.value)===String(forced.value)))opts.unshift({value:forced.value,label:forced.label||forced.value});if(isMultiSelectList(q)){const selected=new Set(Array.isArray(value)?value.map(String):value?[String(value)]:[]),labels=opts.filter(o=>selected.has(String(o.value))).map(o=>o.label),open=state.openMultiSelect===`${ficheMode?"f":"p"}:${code}`,summary=open?"Sélectionner des modalités":(labels.length?labels.join(", "):"— Sélectionner —");return `<div class="select-group multi-select-group"><details class="multi-select-dropdown" data-multiselect-details="${escapeHtml(code)}" data-multiselect-scope="${ficheMode?"f":"p"}"${open?" open":""}><summary><span>${escapeHtml(summary)}</span><small>${selected.size?`${selected.size} sélection${selected.size>1?"s":""}`:""}</small></summary><div class="multi-select-panel">${opts.map(o=>`<label class="multi-select-option"><input type="checkbox" data-multiselect="1" data-${ficheMode?"fiche-":""}question="${escapeHtml(code)}" value="${escapeHtml(o.value)}" data-exclusive="${o.exclusive?"1":"0"}"${selected.has(String(o.value))?" checked":""}${readOnly?" disabled":""}><span>${escapeHtml(o.label)}</span></label>`).join("")}</div></details>${!readOnly?`<button type="button" class="clear-answer" data-${ficheMode?"clear-fiche-question":"clear-question"}="${escapeHtml(code)}">Effacer la réponse</button>`:""}</div>`;}return `<div class="select-group"><select ${attrs}><option value="">— Sélectionner —</option>${opts.map(o=>`<option value="${escapeHtml(o.value)}"${String(value)===String(o.value)?" selected":""}>${escapeHtml(o.label)}</option>`).join("")}</select>${!readOnly?`<button type="button" class="clear-answer" data-${ficheMode?"clear-fiche-question":"clear-question"}="${escapeHtml(code)}">Effacer la réponse</button>`:""}</div>`;}
   if (kind==="radio") return `<div class="radio-group">${q.options.map(o=>`<label class="radio-option"><input type="radio" name="${escapeHtml(code)}" data-${ficheMode?"fiche-":""}question="${escapeHtml(code)}" value="${escapeHtml(o.value)}"${String(value)===String(o.value)?" checked":""}${readOnly?" disabled":""}><span>${escapeHtml(o.label)}</span></label>`).join("")}${!readOnly?`<button type="button" class="clear-answer" data-${ficheMode?"clear-fiche-question":"clear-question"}="${escapeHtml(code)}">Effacer la réponse</button>`:""}</div>`;
   if (kind==="checkbox") {const selected=new Set(Array.isArray(value)?value.map(String):value?[String(value)]:[]);return `<div class="checkbox-group">${q.options.map(o=>`<label class="radio-option"><input type="checkbox" data-${ficheMode?"fiche-":""}question="${escapeHtml(code)}" value="${escapeHtml(o.value)}" data-exclusive="${o.exclusive?"1":"0"}"${selected.has(String(o.value))?" checked":""}${readOnly?" disabled":""}><span>${escapeHtml(o.label)}</span></label>`).join("")}${!readOnly?`<button type="button" class="clear-answer" data-${ficheMode?"clear-fiche-question":"clear-question"}="${escapeHtml(code)}">Effacer la réponse</button>`:""}</div>`;}
@@ -1920,6 +1964,7 @@ function render() {
     if(!closeArchiveEditorForNavigation())return;
     changePeriodView(state.periodConfig?.defaultPeriod||state.periodConfig?.selectable?.[0]?.Periode_Code||"",{home:true});
   });
+  bindAnswerTextareas(root);
   root.querySelectorAll("[data-question]").forEach(el=>el.addEventListener("change", onAnswer));
   root.querySelectorAll("[data-multiselect-details]").forEach(el=>{const key=`${el.dataset.multiselectScope||"p"}:${el.dataset.multiselectDetails}`,panel=el.querySelector(".multi-select-panel");if(el.open&&panel){const y=Number(state.multiSelectScroll?.[key]||0);requestAnimationFrame(()=>requestAnimationFrame(()=>{panel.scrollTop=y}))}el.addEventListener("toggle",()=>{if(el.open){state.openMultiSelect=key;const title=el.querySelector("summary span");if(title)title.textContent="Sélectionner des modalités";return;}if(state.openMultiSelect===key)state.openMultiSelect="";const code=el.dataset.multiselectDetails,scope=el.dataset.multiselectScope||"p";if(scope==="p"){const target=el.querySelector(`[data-question="${CSS.escape(code)}"]`);if(target)renderPreservingInputFocus(target);else render();}else{const target=el.querySelector(`[data-fiche-question="${CSS.escape(code)}"]`);if(target)renderPreservingInputFocus(target);else render();}})});
   root.querySelectorAll("input[data-question]:not([type=checkbox]):not([type=radio]),textarea[data-question]").forEach(el=>el.addEventListener("input", onAnswer));
