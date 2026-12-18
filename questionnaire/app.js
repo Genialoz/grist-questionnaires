@@ -2397,6 +2397,72 @@ export function validateVisiblePage(page, answers={},definition=state.definition
   return errors;
 }
 
+// À la validation finale, retrouver le premier champ visible en erreur,
+// y compris lorsqu'il est sur une autre page ou dans une famille de fiches.
+export function firstWholeResponseError(vm, allErrors={}) {
+  const principal=allErrors.principal??{}, fiches=allErrors.fiches??{};
+  const ficheEntries=Object.entries(fiches);
+  const visitType=(type,pageIndex)=>{
+    const code=String(type?.code??"");
+    const entry=code?ficheEntries.find(([key])=>key===code||key.startsWith(`${code}:`)||key.startsWith(`${code}@`)):null;
+    if(entry){
+      const issue=entry[1], message=typeof issue==="string"?issue:Object.values(issue??{}).find(Boolean);
+      const indexMatch=entry[0].match(/:(\d+)$/),ficheIndex=indexMatch?Number(indexMatch[1]):null;
+      const questionCode=typeof issue==="object"?Object.keys(issue??{})[0]:null;
+      const question=(type.questions??[]).find(q=>codeOf(q.Question_Code)===questionCode);
+      const questionLabel=question?richTextPlain(first(question,["Libelle","Libellé","Titre"],questionCode)):"";
+      const label=ficheIndex===null?String(type.labelPlural||type.labelSingular||"Fiches"):`${type.labelSingular||"Fiche"} n° ${ficheIndex+1}`;
+      return {pageIndex,kind:"fiche",typeCode:code,ficheIndex,label,message:`${questionLabel?`« ${questionLabel} » : `:""}${message||"Cette fiche contient des réponses à compléter."}`};
+    }
+    for(const child of type.children??[]){const result=visitType(child,pageIndex);if(result)return result;}
+    return null;
+  };
+  for(let pageIndex=0;pageIndex<(vm?.pages?.length??0);pageIndex++){
+    const page=vm.pages[pageIndex];
+    for(const section of page.sections??[])for(const q of section.questions??[]){
+      const code=codeOf(q.Question_Code);
+      if(Object.hasOwn(principal,code))return {pageIndex,kind:"question",code,label:richTextPlain(first(q,["Libelle","Libellé","Titre"],code)),message:String(principal[code])};
+    }
+    for(const type of page.repeatableTypes??[]){const result=visitType(type,pageIndex);if(result)return result;}
+  }
+  return null;
+}
+
+// Remplacer le message hors écran par un guidage vers le premier problème.
+// Le render est indispensable : sinon le spinner reste visible indéfiniment.
+function showWholeResponseValidationErrors(vm,allErrors){
+  clearActionFeedback();
+  state.saveError="";
+  const issue=firstWholeResponseError(vm,allErrors);
+  if(issue&&issue.pageIndex!==state.pageIndex)navigateToPage(vm,issue.pageIndex);
+  render();
+  const total=Object.keys(allErrors.principal??{}).length+Object.keys(allErrors.fiches??{}).length;
+  const prefix=total===1?"1 élément doit être corrigé":""+total+" éléments doivent être corrigés";
+  const detail=issue?` ${issue.kind==="question"?`Question « ${issue.label} »`:`Fiches « ${issue.label} »`} : ${issue.message}`:" Vérifiez les questions obligatoires et les fiches du questionnaire.";
+  const summary=document.querySelector("[data-page-validation-summary]");
+  if(summary){summary.textContent=`Validation impossible : ${prefix}.${detail}`;summary.hidden=false;}
+  let target=null;
+  if(issue?.kind==="question"){
+    const selector=CSS.escape(issue.code);
+    target=document.querySelector(`[data-field="${selector}"]`);
+    target?.classList.add("invalid");
+    const node=document.querySelector(`[data-error="${selector}"]`);
+    if(node)node.textContent=issue.message;
+  }else if(issue?.kind==="fiche"){
+    const selector=CSS.escape(issue.typeCode);
+    const node=document.querySelector(`[data-fiche-count-error="${selector}"]`);
+    if(node)node.textContent=issue.message;
+    if(issue.ficheIndex!==null){
+      const edit=document.querySelector(`[data-edit-fiche="${selector}"][data-index="${issue.ficheIndex}"]`);
+      target=edit?.closest(".fiche-card")||edit||null;
+    }
+    target=target||node||document.querySelector(`[data-fiche-type="${selector}"]`);
+  }
+  // Un message doit toujours rester visible, même si la question est dans
+  // une fiche repliée ou absente du DOM courant.
+  (target||summary)?.scrollIntoView?.({behavior:"smooth",block:"center"});
+}
+
 async function finalizeFromToc(vm) {
   state.statusMessage="";
   if(state.ficheEditor||state.subFicheEditor){showSaveError(new Error("Enregistrez ou annulez la fiche en cours avant de valider le questionnaire."));return;}
@@ -2405,7 +2471,7 @@ async function finalizeFromToc(vm) {
     clearActionFeedback();state.statusMessage="✓ Vos réponses enregistrées sont conservées pour cette période. Aucune validation supplémentaire n’est nécessaire. Vous pourrez revenir les modifier tant que la période reste ouverte.";render();return;
   }
   const allErrors=validateWholeResponse(state.definition,vm,state.answers,fichesForCurrentPeriod(),validateQuestion,visibleFicheQuestions,ficheTypeVisible);
-  if(Object.keys(allErrors.principal).length || Object.keys(allErrors.fiches).length){clearActionFeedback();showSaveError(new Error("Le questionnaire contient encore des réponses obligatoires à compléter."));return;}
+  if(Object.keys(allErrors.principal).length || Object.keys(allErrors.fiches).length){showWholeResponseValidationErrors(vm,allErrors);return;}
   if(state.previewMode){state.saveError="";state.statusMessage="Aperçu : le questionnaire peut être validé — aucune réponse n’a été enregistrée.";render();return;}
   try { beginActionFeedback("Validation du questionnaire…");state.saving=true; render(); await finalizeResponse(); state.saving=false; clearActionFeedback();state.saveError=""; state.validationJustCompleted=true; state.statusMessage=finalValidationMessage(state.definition?.version); render(); showValidationFeedback(); }
   catch(e){state.saving=false;clearActionFeedback();showSaveError(e);render();}
@@ -2462,7 +2528,7 @@ async function nextPage(vm,page) {
   if(navMode==="retour_page"){
     const targetRaw=codeOf(page.Page_cible_Code);
     const targetIndex=vm.pages.findIndex(p=>String(p.id)===String(targetRaw)||String(codeOf(p.Page_Code))===String(targetRaw));
-    if(targetIndex<0){clearActionFeedback();showSaveError(new Error("La page cible configurée n’est pas visible actuellement."));return;}
+    if(targetIndex<0){clearActionFeedback();showSaveError(new Error("La page cible configurée n’est pas visible actuellement."));render();return;}
     navigateToPage(vm,targetIndex);state.saveError="";clearActionFeedback();render();return;
   }
   const mustFinalize=navMode==="validation_finale" || state.pageIndex>=vm.pages.length-1;
@@ -2471,7 +2537,7 @@ async function nextPage(vm,page) {
     clearActionFeedback();state.statusMessage="✓ Vos réponses enregistrées sont conservées pour cette période. Vous pouvez revenir les compléter tant que la période reste ouverte.";render();return;
   }
   const allErrors=validateWholeResponse(state.definition,vm,state.answers,fichesForCurrentPeriod(),validateQuestion,visibleFicheQuestions,ficheTypeVisible);
-  if(Object.keys(allErrors.principal).length || Object.keys(allErrors.fiches).length){clearActionFeedback();showSaveError(new Error("Le questionnaire contient encore des réponses obligatoires à compléter."));return;}
+  if(Object.keys(allErrors.principal).length || Object.keys(allErrors.fiches).length){showWholeResponseValidationErrors(vm,allErrors);return;}
   if(state.previewMode){clearActionFeedback();state.saveError="";state.statusMessage="Fin de l’aperçu — aucune réponse n’a été enregistrée.";render();return;}
   try { beginActionFeedback("Validation du questionnaire…");state.saving=true; render(); await finalizeResponse(); state.saving=false; clearActionFeedback();state.saveError=""; state.validationJustCompleted=true; state.statusMessage=finalValidationMessage(state.definition?.version); render(); showValidationFeedback(); }
   catch(e){state.saving=false;clearActionFeedback();showSaveError(e);render();}
