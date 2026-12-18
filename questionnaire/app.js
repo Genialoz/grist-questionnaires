@@ -2452,8 +2452,10 @@ function showWholeResponseValidationErrors(vm,allErrors){
     if(node)node.textContent=issue.message;
   }else if(issue?.kind==="fiche"){
     const selector=CSS.escape(issue.typeCode);
+    // Ne pas afficher issue.message dans le résumé des fiches : il contient
+    // parfois le titre d'une question (ex. « ... » : Ce champ est obligatoire).
+    // Le message générique placé au niveau de la page suffit.
     const node=document.querySelector(`[data-fiche-count-error="${selector}"]`);
-    if(node)node.textContent=issue.message;
     if(issue.ficheIndex!==null){
       const edit=document.querySelector(`[data-edit-fiche="${selector}"][data-index="${issue.ficheIndex}"]`);
       target=edit?.closest(".fiche-card")||edit||null;
