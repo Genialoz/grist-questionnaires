@@ -1,5 +1,6 @@
 import {safeRichUrl} from "../shared/rich-links.mjs";
 import {indicatorSubficheConfig,indicatorDraftKey,indicatorAnswersForSave} from "./indicateurs-fiches.mjs";
+import {subfichePlacement} from "./position-sous-fiches.mjs";
 import {shouldHideEmptyReadOnlyText} from "../shared/masquer-texte-vide.mjs";
 import {normalizeDisplaySort, sortFicheRows} from "./fiche-display-sort.mjs";
 import {ficheIdentifier,ficheHeading} from "../shared/fiche-identifiant.js";
@@ -610,6 +611,7 @@ export function buildRepeatableTypes(def, pageCode) {
       indicatorCompact:type.Indicateurs_compacts,
       indicatorValueQuestion:type.Indicateur_question_valeur,
       indicatorUnitQuestion:type.Indicateur_question_unite,
+      positionAfterQuestion:type.Position_apres_question,
       questions,children:[]
     };
   }).filter(type=>type.questions.length>0);
@@ -641,8 +643,8 @@ function subFicheOverview(parentType,parentFiche){
   }).join("");
   return `<div class="subfiche-overview" aria-label="Sous-fiches de cette fiche"><span class="subfiche-overview-title">Sous-fiches</span>${rows}</div>`;
 }
-function pendingSubFiches(parentType){
-  const children=visibleChildTypes(parentType,state.definition,{...state.answers,...(state.ficheEditor?.answers??{})});
+function pendingSubFiches(parentType,allowedCodes=null){
+  const children=visibleChildTypes(parentType,state.definition,{...state.answers,...(state.ficheEditor?.answers??{})}).filter(t=>!allowedCodes||allowedCodes.includes(t.code));
   if(!children.length)return "";
   return `<div class="subfiches-pending"><div class="subfiches-pending-title">Sous-fiches</div><p>Cette fiche comporte des sous-fiches. Enregistrez d’abord la fiche pour pouvoir les renseigner.</p><div class="subfiches-pending-list">${children.map(type=>`<span>${escapeHtml(type.labelPlural)}${Number(type.minimum||0)>0?` — minimum ${Number(type.minimum||0)}`:""}</span>`).join("")}</div></div>`;
 }
@@ -674,10 +676,10 @@ function renderCompactIndicators(type,parentFiche,readOnly=false){
   return `<section class="compact-indicators" data-indicator-group="${escapeHtml(type.code)}"><div class="repeatable-heading"><h4>${escapeHtml(type.labelPlural)}</h4><span>${list.length} indicateur${list.length>1?"s":""}</span></div>${entries||'<p class="empty-fiches">Aucun indicateur prérempli pour cette mesure.</p>'}<p class="help">Les valeurs sont enregistrées individuellement avec le bouton « Enregistrer ». Les libellés et les unités proviennent du préremplissage.</p></section>`;
 }
 
-function renderSubFiches(parentType,parentFiche,readOnly=false){
+function renderSubFiches(parentType,parentFiche,readOnly=false,allowedCodes=null){
   if(!parentFiche?.elementId || !(parentType.children??[]).length) return "";
   const context={...state.answers,...(parentFiche.answers??{}),...(state.ficheEditor?.answers??{})};
-  const childTypes=visibleChildTypes(parentType,state.definition,context);
+  const childTypes=visibleChildTypes(parentType,state.definition,context).filter(t=>!allowedCodes||allowedCodes.includes(t.code));
   if(!childTypes.length)return "";
   return `<div class="subfiches subfiches-inline">${childTypes.map(type=>{
     const compact=renderCompactIndicators(type,parentFiche,readOnly);
@@ -1748,7 +1750,29 @@ export function renderRepeatableType(type,targetState,def,readOnly=false) {
   const cards=visibleRows.map(({fiche,index})=>{const completeness=ficheCompleteness(type,def,fiche,targetState.answers??{},targetState.fiches),card=ficheCardText(type,def,fiche,index),locked=readOnly||fiche.readOnlyImport||!periodEditable(periods,fiche.periodeCode);const periodBadge=periods?.enabled?`<span class="fiche-period-badge">${escapeHtml(periodLabel(periods,fiche.periodeCode))}</span>`:"";return `<article class="fiche-card${fiche.readOnlyImport?" imported-readonly-card":""}"><div class="fiche-card-main"><div class="fiche-title-row"><strong class="fiche-title">${escapeHtml(card.title)}</strong> ${periodBadge}<span class="fiche-status fiche-status-${escapeHtml(completeness.state)}">${escapeHtml(completeness.label)}</span>${locked?` <span class="import-readonly-badge">Lecture seule</span>`:""}</div>${card.identifier?`<div class="fiche-identifier">${escapeHtml(card.identifier)}</div>`:""}${card.summaries.length?`<div class="fiche-summary">${card.summaries.map(item=>`<div class="fiche-summary-item"><span class="fiche-summary-label">${escapeHtml(item.label)} :</span> ${escapeHtml(item.value)}</div>`).join("")}</div>`:""}${subFicheOverview(type,fiche)}</div><div class="fiche-actions"><button type="button" class="btn btn-small" data-edit-fiche="${escapeHtml(type.code)}" data-index="${index}">${locked?"Consulter":"Modifier"}</button>${!locked && periodCanChangeStructure(periods,fiche.periodeCode) && canAddFiche(type,shownList)?`<button type="button" class="btn btn-small" data-duplicate-fiche="${escapeHtml(type.code)}" data-index="${index}">Dupliquer</button>`:""}${periods?.enabled && !fiche.readOnlyImport && !!fiche.periodeCode && (periods.selectable||[]).length && !periodCanChangeStructure(periods,fiche.periodeCode) && type.allowAdd ? `<button type="button" class="btn btn-small" data-copy-archive-fiche="${escapeHtml(type.code)}" data-index="${index}">Reprendre cette fiche</button>` : ""}${!locked && periodCanChangeStructure(periods,fiche.periodeCode) && type.allowDelete?`<button type="button" class="btn btn-small" data-delete-fiche="${escapeHtml(type.code)}" data-index="${index}">Supprimer</button>`:""}</div></article>`;}).join("");
   const empty=shownList.length===0 ? `<p class="empty-fiches">${escapeHtml(type.emptyMessage||`Aucun ${type.labelSingular.toLowerCase()} saisi.`)}</p>` : visibleRows.length===0 ? `<p class="empty-fiches">Aucune fiche ne correspond aux critères.</p>` : "";
   const editedFiche=editor&&editor.index!==null?list[editor.index]:null,editorReadOnly=readOnly||Boolean(editedFiche?.readOnlyImport)||(!!editedFiche&&!periodEditable(periods,editedFiche.periodeCode));
-  const editorHtml=editor ? `<div class="fiche-editor${editorReadOnly?" imported-readonly-card":""}" data-fiche-editor="${escapeHtml(type.code)}"><h3>${editorReadOnly?`Consulter ${escapeHtml(type.labelSingular.toLowerCase())}`:editor.index===null?`Ajouter ${escapeHtml(type.labelSingular.toLowerCase())}`:`Modifier ${escapeHtml(type.labelSingular.toLowerCase())}`}</h3>${visibleFicheQuestions(type,def,{...(targetState.answers??{}),...editor.answers}).map(q=>renderFicheField(q,editor.answers,editorReadOnly||isTrue(editedFiche?.readOnlyQuestions?.[codeOf(q.Question_Code)]),{...(targetState.answers??{}),...editor.answers})).join("")}${editor.index!==null && list[editor.index]?.elementId ? renderSubFiches(type,list[editor.index],editorReadOnly) : pendingSubFiches(type)}${editorReadOnly?`<div class="import-readonly-note">Fiche en lecture seule</div>`:`<div class="fiche-validation-summary" data-fiche-validation-summary role="alert" hidden></div>`}<div class="fiche-editor-actions"><button type="button" class="btn" data-cancel-fiche>${editorReadOnly?"Fermer":"Annuler"}</button>${editorReadOnly?"":`<button type="button" class="btn btn-primary" data-save-fiche>Enregistrer la fiche</button>`}</div></div>`:"";
+  // Insérer les sous-fiches à l'emplacement choisi dans le Concepteur.
+  // Le stockage reste inchangé et une ancre absente retombe sur la fin.
+  let editorFields="";
+  if(editor){
+    const context={...(targetState.answers??{}),...editor.answers};
+    const visibleQuestions=visibleFicheQuestions(type,def,context);
+    const childTypes=visibleChildTypes(type,def,context);
+    const placement=subfichePlacement(childTypes,visibleQuestions);
+    const childMarkup=children=>{
+      if(!children.length)return "";
+      const codes=children.map(child=>child.code);
+      return editor.index!==null && list[editor.index]?.elementId
+        ?renderSubFiches(type,list[editor.index],editorReadOnly,codes)
+        :pendingSubFiches(type,codes);
+    };
+    editorFields+=childMarkup(placement.start);
+    for(const q of visibleQuestions){
+      editorFields+=renderFicheField(q,editor.answers,editorReadOnly||isTrue(editedFiche?.readOnlyQuestions?.[codeOf(q.Question_Code)]),context);
+      editorFields+=childMarkup(placement.after.get(codeOf(q.Question_Code))||[]);
+    }
+    editorFields+=childMarkup(placement.end);
+  }
+  const editorHtml=editor ? `<div class="fiche-editor${editorReadOnly?" imported-readonly-card":""}" data-fiche-editor="${escapeHtml(type.code)}"><h3>${editorReadOnly?`Consulter ${escapeHtml(type.labelSingular.toLowerCase())}`:editor.index===null?`Ajouter ${escapeHtml(type.labelSingular.toLowerCase())}`:`Modifier ${escapeHtml(type.labelSingular.toLowerCase())}`}</h3>${editorFields}${editorReadOnly?`<div class="import-readonly-note">Fiche en lecture seule</div>`:`<div class="fiche-validation-summary" data-fiche-validation-summary role="alert" hidden></div>`}<div class="fiche-editor-actions"><button type="button" class="btn" data-cancel-fiche>${editorReadOnly?"Fermer":"Annuler"}</button>${editorReadOnly?"":`<button type="button" class="btn btn-primary" data-save-fiche>Enregistrer la fiche</button>`}</div></div>`:"";
   const addLabel=`+ ${escapeHtml(type.addButtonLabel||`Ajouter un ${type.labelSingular.toLowerCase()}`)}`;
   const canShowAdd=!readOnly && !editor && type.allowAdd && !periodAtMax && periodCanChangeStructure(periods,targetState.selectedPeriod);
   const addButton=canShowAdd?`<button type="button" class="btn btn-primary add-fiche" data-add-fiche="${escapeHtml(type.code)}" data-add-fiche-normal="${escapeHtml(type.code)}"${atMax?" disabled":""}>${addLabel}</button>`:"";
