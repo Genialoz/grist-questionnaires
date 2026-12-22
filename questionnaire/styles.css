@@ -289,3 +289,18 @@ body{font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;line-height
 /* V4.4.23 : liens explicites dans les titres, descriptions et aides. */
 #app .card a[href^="https://"],#app .card a[href^="http://"]{color:#1555a5;text-decoration:underline;text-underline-offset:2px;overflow-wrap:anywhere}
 #app .card a:focus-visible{outline:2px solid #1555a5;outline-offset:2px}
+
+/* Sous-fiches indicateurs : affichage facultatif, sans impact sur les autres fiches. */
+.compact-indicators {margin:14px 0;padding:14px;border:1px solid #d5dfeb;border-radius:12px;background:#f8fafc;color:#172b4d}
+.compact-indicators .repeatable-heading {margin-bottom:12px}
+.indicator-entry {padding:12px 0;border-top:1px solid #e0e6ee;display:grid;grid-template-columns:minmax(180px,1fr) minmax(210px,1.3fr);column-gap:18px;align-items:start}
+.indicator-entry-label {display:flex;flex-direction:column;gap:4px;padding-top:7px;min-width:0}
+.indicator-entry-label label {font-weight:600;line-height:1.45;overflow-wrap:anywhere}
+.indicator-entry-unit {font-size:.86em;color:#52637c}
+.indicator-entry-input {display:flex;align-items:flex-start;gap:8px;min-width:0}
+.indicator-entry-input input,.indicator-entry-input textarea {width:100%;min-width:0;max-width:100%;background:#fff;color:#152239}
+.indicator-entry-input textarea {resize:vertical;min-height:42px;box-sizing:border-box}
+.indicator-entry-input .btn {flex-shrink:0;white-space:nowrap}
+.indicator-entry .error {grid-column:2;min-height:0;margin-top:3px}
+.indicator-entry.is-readonly .indicator-entry-input textarea,.indicator-entry.is-readonly .indicator-entry-input input {background:#edf1f6;color:#36465a;opacity:1}
+@media (max-width:680px){.indicator-entry {grid-template-columns:1fr;gap:8px}.indicator-entry .error {grid-column:1}.indicator-entry-input {flex-wrap:wrap}}

@@ -1,4 +1,5 @@
 import {safeRichUrl} from "../shared/rich-links.mjs";
+import {indicatorSubficheConfig,indicatorDraftKey,indicatorAnswersForSave} from "./indicateurs-fiches.mjs";
 import {shouldHideEmptyReadOnlyText} from "../shared/masquer-texte-vide.mjs";
 import {normalizeDisplaySort, sortFicheRows} from "./fiche-display-sort.mjs";
 import {ficheIdentifier,ficheHeading} from "../shared/fiche-identifiant.js";
@@ -16,7 +17,7 @@ export const TABLES = [
   "CAMPAGNES","REPONSES","ELEMENTS_REPONSE","VALEURS_REPONSE","SELECTIONS_REPONSE"
 ];
 
-const state = { periodConfig:null, selectedPeriod:"", definition:null, answers:{}, principalReadOnlyQuestions:{}, fiches:{}, ficheEditor:null, subFicheEditor:null, pageIndex:0, pageHistory:[], diagnostics:[], selectedRecord:null, response:null, principalElement:null, principalDirty:false, saving:false, actionFeedback:"", actionFeedbackKind:"", actionFeedbackToken:0, saveError:"", statusMessage:"", validationJustCompleted:false, ficheListUi:{}, previewMode:false, debugEvents:[], openMultiSelect:"", comparison:{active:false,left:"",right:"",selected:[],reference:"",showDiff:false,showPercent:false,showTrend:false,optionsOpen:false,showChart:false,chartType:"bar",chartMetric:"",tableTotals:"auto",chartTotals:false} };
+const state = { periodConfig:null, selectedPeriod:"", definition:null, answers:{}, principalReadOnlyQuestions:{}, fiches:{}, ficheEditor:null, subFicheEditor:null, indicatorDrafts:{}, pageIndex:0, pageHistory:[], diagnostics:[], selectedRecord:null, response:null, principalElement:null, principalDirty:false, saving:false, actionFeedback:"", actionFeedbackKind:"", actionFeedbackToken:0, saveError:"", statusMessage:"", validationJustCompleted:false, ficheListUi:{}, previewMode:false, debugEvents:[], openMultiSelect:"", comparison:{active:false,left:"",right:"",selected:[],reference:"",showDiff:false,showPercent:false,showTrend:false,optionsOpen:false,showChart:false,chartType:"bar",chartMetric:"",tableTotals:"auto",chartTotals:false} };
 
 
 function pageHistoryKey(page){return String(codeOf(page?.Page_Code)||page?.id||"");}
@@ -605,6 +606,10 @@ export function buildRepeatableTypes(def, pageCode) {
       allowDelete:type.Autoriser_suppression===undefined ? true : isTrue(type.Autoriser_suppression),
       titleQuestionCode:resolveRefCode(type.Question_titre_Code,def.questions,"Question_Code"),
       summaryQuestionCodes:resolveRefCodes(type.Question_resume_Code,def.questions,"Question_Code"),
+      // Ces options sont absentes des questionnaires historiques : comportement inchangé.
+      indicatorCompact:type.Indicateurs_compacts,
+      indicatorValueQuestion:type.Indicateur_question_valeur,
+      indicatorUnitQuestion:type.Indicateur_question_unite,
       questions,children:[]
     };
   }).filter(type=>type.questions.length>0);
@@ -641,12 +646,42 @@ function pendingSubFiches(parentType){
   if(!children.length)return "";
   return `<div class="subfiches-pending"><div class="subfiches-pending-title">Sous-fiches</div><p>Cette fiche comporte des sous-fiches. Enregistrez d’abord la fiche pour pouvoir les renseigner.</p><div class="subfiches-pending-list">${children.map(type=>`<span>${escapeHtml(type.labelPlural)}${Number(type.minimum||0)>0?` — minimum ${Number(type.minimum||0)}`:""}</span>`).join("")}</div></div>`;
 }
+// Les indicateurs préremplis restent des sous-fiches Grist ordinaires, mais
+// leurs valeurs se saisissent directement depuis la fiche mesure.
+function renderCompactIndicators(type,parentFiche,readOnly=false){
+  const config=indicatorSubficheConfig(type);
+  if(!config)return null;
+  const list=childFiches(type,parentFiche);
+  const question=type.questions.find(q=>codeOf(q.Question_Code)===config.valueCode);
+  const kind=question?controlKind(question):"text";
+  // Ne pas substituer un champ texte à une question d'un autre type.
+  if(!["text","textarea","number"].includes(kind))return null;
+  const entries=list.map((fiche,index)=>{
+    const key=indicatorDraftKey(type.code,parentFiche.elementId,fiche.elementId);
+    const original=fiche.answers?.[config.valueCode]??"";
+    const current=Object.prototype.hasOwnProperty.call(state.indicatorDrafts,key)?state.indicatorDrafts[key]:original;
+    const title=String(fiche.answers?.[config.titleCode]??"").trim()||`Indicateur ${index+1}`;
+    const unit=config.unitCode?String(fiche.answers?.[config.unitCode]??"").trim():"";
+    const locked=readOnly||parentFiche.readOnlyImport||fiche.readOnlyImport||!periodEditable(state.periodConfig,fiche.periodeCode||parentFiche.periodeCode)||responseIsLocked()||isTrue(question.Lecture_seule)||isTrue(fiche.readOnlyQuestions?.[config.valueCode]);
+    const fieldId=`indicator-${type.code}-${fiche.elementId}`;
+    const fieldAttrs=`id="${escapeHtml(fieldId)}" data-indicator-value="${escapeHtml(key)}" data-indicator-type="${escapeHtml(type.code)}" data-indicator-parent="${escapeHtml(parentFiche.elementId)}" data-indicator-index="${index}" aria-describedby="${escapeHtml(fieldId)}-error" ${locked?"disabled":""}`;
+    const lengthMax=Number(question.Longueur_max)>0?` maxlength="${Math.floor(Number(question.Longueur_max))}"`:"";
+    const control=kind==="textarea"||kind==="text"
+      ?`<textarea ${fieldAttrs}${lengthMax} data-answer-autogrow="${kind==="text"?"short":"long"}" rows="${kind==="text"?1:3}" placeholder="Valeur à renseigner">${escapeHtml(current)}</textarea>`
+      :`<input type="number" ${fieldAttrs} value="${escapeHtml(current)}" ${question.Nb_decimales!==""&&question.Nb_decimales!=null?`step="${1/(10**Number(question.Nb_decimales))}"`:'step="any"'} ${question.Valeur_min!==""&&question.Valeur_min!=null?`min="${escapeHtml(question.Valeur_min)}"`:""} ${question.Valeur_max!==""&&question.Valeur_max!=null?`max="${escapeHtml(question.Valeur_max)}"`:""} placeholder="Valeur">`;
+    return `<div class="indicator-entry${locked?" is-readonly":""}" data-indicator-entry="${escapeHtml(key)}"><div class="indicator-entry-label"><label for="${escapeHtml(fieldId)}">${escapeHtml(title)}${isRequiredQuestion(question)?' <span class="required" aria-label="obligatoire">*</span>':""}</label>${unit?`<span class="indicator-entry-unit">${escapeHtml(unit)}</span>`:""}</div><div class="indicator-entry-input">${control}${locked?'':`<button type="button" class="btn btn-small" data-save-indicator="${escapeHtml(key)}">Enregistrer</button>`}</div><div id="${escapeHtml(fieldId)}-error" class="error" data-indicator-error="${escapeHtml(key)}" role="alert"></div></div>`;
+  }).join("");
+  return `<section class="compact-indicators" data-indicator-group="${escapeHtml(type.code)}"><div class="repeatable-heading"><h4>${escapeHtml(type.labelPlural)}</h4><span>${list.length} indicateur${list.length>1?"s":""}</span></div>${entries||'<p class="empty-fiches">Aucun indicateur prérempli pour cette mesure.</p>'}<p class="help">Les valeurs sont enregistrées individuellement avec le bouton « Enregistrer ». Les libellés et les unités proviennent du préremplissage.</p></section>`;
+}
+
 function renderSubFiches(parentType,parentFiche,readOnly=false){
   if(!parentFiche?.elementId || !(parentType.children??[]).length) return "";
   const context={...state.answers,...(parentFiche.answers??{}),...(state.ficheEditor?.answers??{})};
   const childTypes=visibleChildTypes(parentType,state.definition,context);
   if(!childTypes.length)return "";
   return `<div class="subfiches subfiches-inline">${childTypes.map(type=>{
+    const compact=renderCompactIndicators(type,parentFiche,readOnly);
+    if(compact!==null)return compact;
     const list=childFiches(type,parentFiche);
     // Tri visuel seulement : index désigne toujours la position d'origine pour Modifier / Supprimer.
     const displayRows=filterAndSortFiches(list, {
@@ -2015,6 +2050,19 @@ function render() {
   root.querySelectorAll("[data-export-my-excel]").forEach(el=>el.addEventListener("click",exportMyExcel));
   root.querySelectorAll("[data-save-quit]").forEach(el=>el.addEventListener("click",()=>saveAndQuit()));
   root.querySelectorAll("[data-add-fiche]").forEach(el=>el.addEventListener("click",e=>{const typeCode=e.currentTarget.dataset.addFiche;if(!periodCanChangeStructure(state.periodConfig,state.selectedPeriod))return;createDraftFiche(state,typeCode);render();scrollToEditor(`[data-fiche-editor="${CSS.escape(typeCode)}"]`)}));
+  root.querySelectorAll("[data-indicator-value]").forEach(el=>el.addEventListener("input",e=>{
+    const key=e.currentTarget.dataset.indicatorValue;
+    const input=e.currentTarget;
+    const typeCode=input.dataset.indicatorType,parentId=parentElementIdFromDataset(input.dataset.indicatorParent),index=Number(input.dataset.indicatorIndex);
+    const fiche=(state.fiches[typeCode]??[]).filter(f=>String(f.parentElementId)===String(parentId))[index];
+    if(!fiche||!key)return;
+    const type=findRepeatableType(vm.pages[state.pageIndex]?.repeatableTypes??[],typeCode);
+    const cfg=indicatorSubficheConfig(type);
+    if(!cfg)return;
+    if(String(input.value)===String(fiche.answers?.[cfg.valueCode]??""))delete state.indicatorDrafts[key];
+    else state.indicatorDrafts[key]=input.value;
+  }));
+  root.querySelectorAll("[data-save-indicator]").forEach(el=>el.addEventListener("click",()=>saveCompactIndicator(el.dataset.saveIndicator)));
   root.querySelectorAll("[data-add-subfiche]").forEach(el=>el.addEventListener("click",e=>{const typeCode=e.currentTarget.dataset.addSubfiche,parentId=parentElementIdFromDataset(e.currentTarget.dataset.parentElement);if(!periodCanChangeStructure(state.periodConfig,state.definition.responseElements.find(x=>String(x.id)===String(parentId))?.Periode_Code))return;state.subFicheEditor={typeCode,index:null,parentElementId:parentElementIdFromDataset(e.currentTarget.dataset.parentElement),answers:{}};render();scrollToEditor(`[data-subfiche-editor="${CSS.escape(typeCode)}"]`)}));
   root.querySelectorAll("[data-edit-subfiche]").forEach(el=>el.addEventListener("click",e=>{const typeCode=e.currentTarget.dataset.editSubfiche,parentElementId=parentElementIdFromDataset(e.currentTarget.dataset.parentElement),index=Number(e.currentTarget.dataset.subIndex),list=(state.fiches[typeCode]??[]).filter(f=>String(f.parentElementId)===String(parentElementId));state.subFicheEditor={typeCode,index,parentElementId,answers:{...(list[index]?.answers??{})}};render();scrollToEditor("[data-subfiche-editor]")}));
   root.querySelectorAll("[data-duplicate-subfiche]").forEach(el=>el.addEventListener("click",e=>duplicateRespondentFiche(e.currentTarget.dataset.duplicateSubfiche,Number(e.currentTarget.dataset.subIndex),parentElementIdFromDataset(e.currentTarget.dataset.parentElement))));
@@ -2027,6 +2075,10 @@ function render() {
     observer.observe(normal);
   });
   root.querySelectorAll("[data-edit-fiche]").forEach(el=>el.addEventListener("click",e=>{
+    if(Object.keys(state.indicatorDrafts).length){
+      if(!globalThis.confirm?.("Des valeurs d’indicateurs ne sont pas enregistrées. Quitter sans les enregistrer ?"))return;
+      state.indicatorDrafts={};
+    }
     const typeCode=e.currentTarget.dataset.editFiche, index=Number(e.currentTarget.dataset.index);
     state.ficheEditor={typeCode,index,answers:{...(state.fiches[typeCode]?.[index]?.answers ?? {})}}; state.subFicheEditor=null; render(); scrollToEditor(`[data-fiche-editor="${CSS.escape(typeCode)}"]`);
   }));
@@ -2052,7 +2104,10 @@ function render() {
     const ed=e.currentTarget.closest("[data-subfiche-editor]")?state.subFicheEditor:state.ficheEditor;
     if(ed) clearFicheAnswer(ed,e.currentTarget.dataset.clearFicheQuestion);
   }));
-  root.querySelector("[data-cancel-fiche]")?.addEventListener("click",()=>{state.ficheEditor=null;state.subFicheEditor=null;render()});
+  root.querySelector("[data-cancel-fiche]")?.addEventListener("click",()=>{
+    if(Object.keys(state.indicatorDrafts).length&&!globalThis.confirm?.("Des valeurs d’indicateurs ne sont pas enregistrées. Quitter sans les enregistrer ?"))return;
+    state.indicatorDrafts={};state.ficheEditor=null;state.subFicheEditor=null;render();
+  });
   root.querySelector("[data-save-fiche]")?.addEventListener("click",()=>saveCurrentFiche());
   root.querySelector("[data-cancel-subfiche]")?.addEventListener("click",()=>{state.subFicheEditor=null;render();scrollToEditor("[data-fiche-editor]")});
   root.querySelector("[data-save-subfiche]")?.addEventListener("click",()=>saveCurrentSubFiche());
@@ -2245,6 +2300,7 @@ export function collectFicheAnswers(root, currentAnswers={}) {
 
 async function saveCurrentFiche() {
   if (!state.ficheEditor) return;
+  if(Object.keys(state.indicatorDrafts).length){showSaveError(new Error("Enregistrez les valeurs d’indicateurs modifiées avant d’enregistrer la fiche."));return;}
   if (state.subFicheEditor) { showSaveError(new Error("Enregistrez ou annulez la sous-fiche en cours avant d’enregistrer la fiche.")); return; }
   // Read the rendered controls once more at save time. This makes radio/select
   // persistence independent from change/input event timing and re-renders.
@@ -2298,6 +2354,43 @@ async function saveCurrentFiche() {
     state.saving=false; showActionSuccess("Fiche enregistrée");
     if(keepOpenForSubFiches) scrollToEditor(`[data-fiche-editor="${CSS.escape(type.code)}"] .subfiches`);
   } catch(e) { state.saving=false; clearActionFeedback();showSaveError(e); render(); }
+}
+
+async function saveCompactIndicator(key){
+  if(state.saving||!key)return;
+  const input=[...document.querySelectorAll("[data-indicator-value]")].find(el=>el.dataset.indicatorValue===key);
+  if(!input||input.disabled)return;
+  const typeCode=input.dataset.indicatorType,parentId=parentElementIdFromDataset(input.dataset.indicatorParent),index=Number(input.dataset.indicatorIndex);
+  const vm=buildViewModel(state.definition,state.answers),page=vm.pages[state.pageIndex];
+  const type=findRepeatableType(page?.repeatableTypes??[],typeCode);
+  const cfg=indicatorSubficheConfig(type);
+  const list=(state.fiches[typeCode]??[]).filter(f=>String(f.parentElementId)===String(parentId));
+  const fiche=list[index],parent=Object.values(state.fiches).flat().find(f=>String(f.elementId)===String(parentId));
+  const q=type?.questions.find(x=>codeOf(x.Question_Code)===cfg?.valueCode);
+  const row=document.querySelectorAll("[data-indicator-entry]");
+  const entry=[...row].find(el=>el.dataset.indicatorEntry===key);
+  const errorNode=entry?.querySelector("[data-indicator-error]");
+  if(errorNode)errorNode.textContent="";
+  if(!type||!cfg||!fiche||!parent||!q)return;
+  if(responseIsLocked()||parent.readOnlyImport||fiche.readOnlyImport||isTrue(q.Lecture_seule)||isTrue(fiche.readOnlyQuestions?.[cfg.valueCode])||!periodEditable(state.periodConfig,fiche.periodeCode||parent.periodeCode))return;
+  // Préserver le libellé et l'unité d'origine : seule la valeur est remplacée.
+  const answers=indicatorAnswersForSave(fiche,cfg.valueCode,input.value);
+  const errors=validateFiche(type,state.definition,answers,{...state.answers,...(state.ficheEditor?.answers??{})});
+  if(Object.keys(errors).length){
+    if(errorNode)errorNode.textContent=errors[cfg.valueCode]||"Veuillez compléter les informations obligatoires de cet indicateur.";
+    input.focus();return;
+  }
+  if(state.previewMode){
+    fiche.answers=answers;delete state.indicatorDrafts[key];showActionSuccess("Valeur de l’indicateur enregistrée (aperçu)");return;
+  }
+  try{
+    state.saving=true;beginActionFeedback("Enregistrement de l’indicateur…");
+    await persistFiche(type,{typeCode,index,parentElementId:parentId,answers},null,{questionCodes:[cfg.valueCode]});
+    delete state.indicatorDrafts[key];state.saving=false;
+    showActionSuccess("Indicateur enregistré");
+  }catch(error){
+    state.saving=false;clearActionFeedback();showSaveError(error);render();
+  }
 }
 
 async function saveCurrentSubFiche() {
@@ -2847,9 +2940,15 @@ async function savePrincipal(){try{
   state.saving=false;
   return true;
 }catch(e){state.saving=false;clearActionFeedback();showSaveError(e);render();return false;}}
-async function persistFiche(type,editor,periodOverride=null){assertResponseEditable();await ensureResponse();await refreshPersistenceRows();if(editor.parentElementId){const parent=state.definition.responseElements.find(e=>String(e.id)===String(editor.parentElementId));if(!(editor.index==null?periodCanChangeStructure:periodEditable)(state.periodConfig,parent?.Periode_Code))throw new Error("La période de la fiche parente ne permet pas cette action.");if(isTrue(parent?.Lecture_seule_import))throw new Error("La fiche parente préremplie est en lecture seule.");}const scoped=(state.fiches[type.code]??[]).filter(f=>!editor.parentElementId||String(f.parentElementId)===String(editor.parentElementId));let fiche=editor.index==null?null:scoped[editor.index];if(fiche?.readOnlyImport)throw new Error("Cette fiche préremplie est en lecture seule.");
+async function persistFiche(type,editor,periodOverride=null,options={}){assertResponseEditable();await ensureResponse();await refreshPersistenceRows();if(editor.parentElementId){const parent=state.definition.responseElements.find(e=>String(e.id)===String(editor.parentElementId));if(!(editor.index==null?periodCanChangeStructure:periodEditable)(state.periodConfig,parent?.Periode_Code))throw new Error("La période de la fiche parente ne permet pas cette action.");if(isTrue(parent?.Lecture_seule_import))throw new Error("La fiche parente préremplie est en lecture seule.");}const scoped=(state.fiches[type.code]??[]).filter(f=>!editor.parentElementId||String(f.parentElementId)===String(editor.parentElementId));let fiche=editor.index==null?null:scoped[editor.index];if(fiche?.readOnlyImport)throw new Error("Cette fiche préremplie est en lecture seule.");
  if(!fiche&&!editor.parentElementId&&!periodCanChangeStructure(state.periodConfig,periodOverride||state.selectedPeriod))throw new Error("Création impossible dans une période archivée."); if(fiche&&!periodEditable(state.periodConfig,fiche.periodeCode))throw new Error("Cette période est archivée ou fermée à la modification.");let el=fiche?state.definition.responseElements.find(e=>e.id===fiche.elementId||codeOf(e.Element_Code)===fiche.elementCode):null;if(el){assertRevision(fiche.revision,el.Revision);}else{const ec=uniqueCode("ELT");const typeId=rowIdByCode(state.definition.ficheTypes,"TypeFiche_Code",type.code);const fields={Element_Code:ec,Reponse_Code:state.response.id,TypeFiche_Code:typeId,Type_element:editor.parentElementId?"Sous-fiche":"Fiche",Statut:"Brouillon",Ordre:scoped.length+1,Revision:1,Supprime_logiquement:false,Cle_creation_ACL:creationAclKey()};if(editor.parentElementId)fields.Parent_Code=editor.parentElementId;const selectedPeriod=periodForNewFiche(state.periodConfig,periodOverride||state.selectedPeriod,editor.parentElementId,state.definition.responseElements);if(selectedPeriod)fields.Periode_Code=selectedPeriod;await grist.docApi.applyUserActions([["AddRecord","ELEMENTS_REPONSE",null,fields]]);await refreshPersistenceRows();el=state.definition.responseElements.find(e=>codeOf(e.Element_Code)===ec);}
-  await writeAnswers(el,type.questions,editor.answers);await bumpElementRevision(el);await refreshPersistenceRows();const h=hydratedCurrentResponse();state.fiches=h.fiches;state.response=h.response;state.principalElement=h.principalElement;
+  // Mode Indicateurs : écrire UNIQUEMENT la question Valeur.
+  // Ni la question de titre ni celle d’unité ne sont modifiées ou même envoyées à Grist.
+  const writeQuestions=Array.isArray(options.questionCodes)
+    ?type.questions.filter(q=>options.questionCodes.includes(codeOf(q.Question_Code)))
+    :type.questions;
+  if(Array.isArray(options.questionCodes)&&writeQuestions.length!==options.questionCodes.length)throw new Error("Question indicateur introuvable.");
+  await writeAnswers(el,writeQuestions,editor.answers);await bumpElementRevision(el);await refreshPersistenceRows();const h=hydratedCurrentResponse();state.fiches=h.fiches;state.response=h.response;state.principalElement=h.principalElement;
 }
 // Copie d'une fiche de répondant : réutilise le flux de création et ses ACL existantes.
 // Chaque élément et chaque valeur reçoit un nouvel identifiant via persistFiche.
@@ -3085,7 +3184,7 @@ function renderDirectPreviewChooser(versions){
     const version=document.querySelector("#direct-preview-version").value;
     if(!versions.some(v=>(v.code||String(v.id))===version))return;
     state.directPreviewVersion=version;state.pageIndex=0;state.pageHistory=[];
-    state.answers={};state.fiches={};state.response=null;state.principalElement=null;state.selectedRecord=null;
+    state.answers={};state.fiches={};state.indicatorDrafts={};state.response=null;state.principalElement=null;state.selectedRecord=null;
     state.principalDirty=false;state.principalReadOnlyQuestions={};state.ficheEditor=null;state.subFicheEditor=null;
     setPendingUniqueResumeToken("");
     await boot();
